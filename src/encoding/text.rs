@@ -544,6 +544,7 @@ impl MetricEncoder<'_> {
         self.newline()?;
 
         let mut cummulative = 0;
+        let mut inf_seen = false;
         for (i, (upper_bound, count)) in buckets.iter().enumerate() {
             cummulative += count;
 
@@ -551,6 +552,7 @@ impl MetricEncoder<'_> {
             self.write_suffix("bucket")?;
 
             if *upper_bound == f64::INFINITY {
+                inf_seen = true;
                 self.encode_labels(Some(&[("le", "+Inf")]))?;
             } else {
                 self.encode_labels(Some(&[("le", *upper_bound)]))?;
@@ -564,6 +566,15 @@ impl MetricEncoder<'_> {
                 self.encode_exemplar(exemplar)?
             }
 
+            self.newline()?;
+        }
+
+        if !inf_seen {
+            self.write_prefix_name_unit()?;
+            self.write_suffix("bucket")?;
+            self.encode_labels(Some(&[("le", "+Inf")]))?;
+            self.writer.write_str(" ")?;
+            self.writer.write_str(itoa::Buffer::new().format(count))?;
             self.newline()?;
         }
 
@@ -1425,6 +1436,53 @@ mod tests {
 
         let mut encoded = String::new();
         assert!(encode(&mut encoded, &registry).is_err());
+    }
+
+    #[test]
+    fn encode_histogram_without_infinite_bucket() {
+        #[derive(Debug)]
+        struct Collector {
+            buckets: Vec<(f64, u64)>,
+        }
+
+        impl crate::collector::Collector for Collector {
+            fn encode(
+                &self,
+                mut encoder: crate::encoding::DescriptorEncoder,
+            ) -> Result<(), std::fmt::Error> {
+                let mut metric_encoder = encoder.encode_descriptor(
+                    "my_histogram",
+                    "My histogram",
+                    None,
+                    MetricType::Histogram,
+                )?;
+                metric_encoder.encode_histogram::<NoLabelSet>(3.5, 3, &self.buckets, None)
+            }
+        }
+
+        fn encode_buckets(buckets: Vec<(f64, u64)>) -> String {
+            let mut registry = Registry::default();
+            registry.register_collector(Box::new(Collector { buckets }));
+            let mut encoded = String::new();
+            encode(&mut encoded, &registry).unwrap();
+            encoded
+        }
+
+        let encoded = encode_buckets(vec![(1.0, 1), (2.0, 1)]);
+        let expected = "# HELP my_histogram My histogram\n".to_owned()
+            + "# TYPE my_histogram histogram\n"
+            + "my_histogram_sum 3.5\n"
+            + "my_histogram_count 3\n"
+            + "my_histogram_bucket{le=\"1.0\"} 1\n"
+            + "my_histogram_bucket{le=\"2.0\"} 2\n"
+            + "my_histogram_bucket{le=\"+Inf\"} 3\n"
+            + "# EOF\n";
+        assert_eq!(expected, encoded);
+        parse_with_python_client(Parser::OpenMetricsParser, &encoded);
+
+        let encoded = encode_buckets(vec![(1.0, 1), (f64::INFINITY, 2)]);
+        assert_eq!(1, encoded.matches("le=\"+Inf\"").count());
+        parse_with_python_client(Parser::OpenMetricsParser, &encoded);
     }
 
     #[test]
