@@ -10,6 +10,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Open Metrics [`Counter`] to measure discrete events.
 ///
@@ -40,10 +41,20 @@ use std::sync::Arc;
 /// counter.inc();
 /// let _value: f64 = counter.get();
 /// ```
+///
+/// ## Exposing the time the [`Counter`] was created
+///
+/// ```
+/// # use prometheus_client::metrics::counter::Counter;
+/// # use std::time::SystemTime;
+/// let counter: Counter = Counter::default().with_created(SystemTime::now());
+/// counter.inc();
+/// ```
 #[cfg(target_has_atomic = "64")]
 #[derive(Debug)]
 pub struct Counter<N = u64, A = AtomicU64> {
     value: Arc<A>,
+    created: Option<SystemTime>,
     phantom: PhantomData<N>,
 }
 
@@ -52,6 +63,7 @@ pub struct Counter<N = u64, A = AtomicU64> {
 #[derive(Debug)]
 pub struct Counter<N = u32, A = AtomicU32> {
     value: Arc<A>,
+    created: Option<SystemTime>,
     phantom: PhantomData<N>,
 }
 
@@ -59,6 +71,7 @@ impl<N, A> Clone for Counter<N, A> {
     fn clone(&self) -> Self {
         Self {
             value: self.value.clone(),
+            created: self.created,
             phantom: PhantomData,
         }
     }
@@ -68,8 +81,44 @@ impl<N, A: Default> Default for Counter<N, A> {
     fn default() -> Self {
         Counter {
             value: Arc::new(A::default()),
+            created: None,
             phantom: PhantomData,
         }
+    }
+}
+
+impl<N, A> Counter<N, A> {
+    /// Expose `created` as the time this [`Counter`] started counting.
+    ///
+    /// OpenMetrics text encodes it as a `_created` sample, OpenMetrics
+    /// protobuf as `created` and Prometheus protobuf as `start_timestamp`. The
+    /// Prometheus text format has no such sample and omits it. OpenMetrics 2.0
+    /// and Prometheus call this value the start timestamp.
+    ///
+    /// It lets an ingestor such as Prometheus count the first increments of a
+    /// series it has not seen before. Clones made before the call have no
+    /// created time. Encoding fails for a time before the Unix epoch, as it
+    /// does for exemplar timestamps.
+    ///
+    /// ```
+    /// # use prometheus_client::metrics::counter::Counter;
+    /// # use prometheus_client::metrics::family::Family;
+    /// # use std::time::SystemTime;
+    /// // Every series records the time it was first used.
+    /// type Labels = Vec<(String, String)>;
+    /// let requests = Family::<Labels, Counter>::new_with_constructor(|| {
+    ///     Counter::default().with_created(SystemTime::now())
+    /// });
+    /// requests.get_or_create(&vec![("method".into(), "GET".into())]).inc();
+    /// ```
+    pub fn with_created(mut self, created: SystemTime) -> Self {
+        self.created = Some(created);
+        self
+    }
+
+    /// The time this [`Counter`] started counting, if it exposes one.
+    pub fn created(&self) -> Option<SystemTime> {
+        self.created
     }
 }
 
@@ -204,7 +253,7 @@ where
     A: Atomic<N>,
 {
     fn encode(&self, mut encoder: MetricEncoder) -> Result<(), std::fmt::Error> {
-        encoder.encode_counter::<NoLabelSet, _, u64>(&self.get(), None)
+        encoder.encode_counter_with_created::<NoLabelSet, _, u64>(&self.get(), None, self.created)
     }
 
     fn metric_type(&self) -> MetricType {
@@ -218,12 +267,23 @@ where
 #[derive(Debug, Default)]
 pub struct ConstCounter<N = u64> {
     value: N,
+    created: Option<SystemTime>,
 }
 
 impl<N> ConstCounter<N> {
     /// Creates a new [`ConstCounter`].
     pub fn new(value: N) -> Self {
-        Self { value }
+        Self {
+            value,
+            created: None,
+        }
+    }
+
+    /// Expose `created` as the time the value started counting, see
+    /// [`Counter::with_created`].
+    pub fn with_created(mut self, created: SystemTime) -> Self {
+        self.created = Some(created);
+        self
     }
 }
 
@@ -236,7 +296,7 @@ where
     N: crate::encoding::EncodeCounterValue,
 {
     fn encode(&self, mut encoder: MetricEncoder) -> Result<(), std::fmt::Error> {
-        encoder.encode_counter::<NoLabelSet, _, u64>(&self.value, None)
+        encoder.encode_counter_with_created::<NoLabelSet, _, u64>(&self.value, None, self.created)
     }
 
     fn metric_type(&self) -> MetricType {
@@ -254,6 +314,22 @@ mod tests {
         let counter: Counter = Counter::default();
         assert_eq!(0, counter.inc());
         assert_eq!(1, counter.get());
+    }
+
+    #[test]
+    fn family_series_get_their_created_time_when_first_used() {
+        use crate::metrics::family::Family;
+
+        let family = Family::<Vec<(String, String)>, Counter>::new_with_constructor(|| {
+            Counter::default().with_created(SystemTime::now())
+        });
+        let before = SystemTime::now();
+        let created = family
+            .get_or_create(&vec![("method".to_string(), "GET".to_string())])
+            .created()
+            .unwrap();
+
+        assert!(before <= created && created <= SystemTime::now());
     }
 
     #[cfg(target_has_atomic = "64")]

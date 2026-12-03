@@ -30,7 +30,7 @@ pub mod openmetrics_data_model {
     include!(concat!(env!("OUT_DIR"), "/openmetrics.rs"));
 }
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, time::SystemTime};
 
 use crate::metrics::MetricType;
 use crate::registry::{Registry, Unit};
@@ -163,6 +163,7 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &CounterValue,
         exemplar: Option<&Exemplar<S, ExemplarValue>>,
+        created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         let mut value = openmetrics_data_model::counter_value::Total::IntValue(0);
         let mut e = CounterValueEncoder { value: &mut value }.into();
@@ -175,7 +176,7 @@ impl MetricEncoder<'_> {
                     openmetrics_data_model::CounterValue {
                         total: Some(value),
                         exemplar: exemplar.map(|e| e.try_into()).transpose()?,
-                        ..Default::default()
+                        created: created.map(Into::into),
                     },
                 )),
                 ..Default::default()
@@ -256,6 +257,7 @@ impl MetricEncoder<'_> {
         count: u64,
         buckets: &[(f64, u64)],
         exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
+        created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         let buckets = buckets
             .iter()
@@ -277,7 +279,7 @@ impl MetricEncoder<'_> {
                 value: Some(openmetrics_data_model::metric_point::Value::HistogramValue(
                     openmetrics_data_model::HistogramValue {
                         count,
-                        created: None,
+                        created: created.map(Into::into),
                         buckets,
                         sum: Some(openmetrics_data_model::histogram_value::Sum::DoubleValue(
                             sum,
@@ -297,13 +299,13 @@ impl MetricEncoder<'_> {
         count: u64,
         buckets: &[(f64, u64)],
         exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
-        _native: NativeHistogram<'_>,
+        native: NativeHistogram<'_>,
     ) -> Result<(), std::fmt::Error> {
         if buckets.is_empty() {
             return Err(std::fmt::Error);
         }
 
-        self.encode_histogram(sum, count, buckets, exemplars)
+        self.encode_histogram(sum, count, buckets, exemplars, native.created)
     }
 }
 
@@ -509,6 +511,43 @@ mod tests {
                 assert_eq!(Some(expected), value.total);
                 assert_eq!(None, value.exemplar);
                 assert_eq!(None, value.created);
+            }
+            _ => panic!("wrong value type"),
+        }
+    }
+
+    #[test]
+    fn encode_counter_and_histogram_with_created() {
+        let created = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_520_430_000_123);
+        let expected = Some(Timestamp {
+            seconds: 1_520_430_000,
+            nanos: 123_000_000,
+        });
+
+        let mut registry = Registry::default();
+        registry.register(
+            "my_counter",
+            "My counter",
+            Counter::<u64>::default().with_created(created),
+        );
+        let metric_set = encode(&registry).unwrap();
+        match extract_metric_point_value(&metric_set) {
+            openmetrics_data_model::metric_point::Value::CounterValue(value) => {
+                assert_eq!(expected, value.created);
+            }
+            _ => panic!("wrong value type"),
+        }
+
+        let mut registry = Registry::default();
+        registry.register(
+            "my_histogram",
+            "My histogram",
+            Histogram::new([1.0]).with_created(created),
+        );
+        let metric_set = encode(&registry).unwrap();
+        match extract_metric_point_value(&metric_set) {
+            openmetrics_data_model::metric_point::Value::HistogramValue(value) => {
+                assert_eq!(expected, value.created);
             }
             _ => panic!("wrong value type"),
         }
