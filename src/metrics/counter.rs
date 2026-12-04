@@ -90,15 +90,14 @@ impl<N, A: Default> Default for Counter<N, A> {
 impl<N, A> Counter<N, A> {
     /// Expose `created` as the time this [`Counter`] started counting.
     ///
-    /// OpenMetrics text encodes it as a `_created` sample, OpenMetrics
-    /// protobuf as `created` and Prometheus protobuf as `start_timestamp`. The
-    /// Prometheus text format has no such sample and omits it. OpenMetrics 2.0
-    /// and Prometheus call this value the start timestamp.
+    /// OpenMetrics protobuf encodes it as `created` and Prometheus protobuf as
+    /// `start_timestamp`. The text formats omit it. OpenMetrics 2.0 and
+    /// Prometheus call this value the start timestamp.
     ///
     /// It lets an ingestor such as Prometheus count the first increments of a
     /// series it has not seen before. Clones made before the call have no
-    /// created time. Encoding fails for a time before the Unix epoch, as it
-    /// does for exemplar timestamps.
+    /// created time. Prometheus protobuf encoding fails for a time before the
+    /// Unix epoch, as it does for exemplar timestamps.
     ///
     /// ```
     /// # use prometheus_client::metrics::counter::Counter;
@@ -114,11 +113,6 @@ impl<N, A> Counter<N, A> {
     pub fn with_created(mut self, created: SystemTime) -> Self {
         self.created = Some(created);
         self
-    }
-
-    /// The time this [`Counter`] started counting, if it exposes one.
-    pub fn created(&self) -> Option<SystemTime> {
-        self.created
     }
 }
 
@@ -314,22 +308,6 @@ mod tests {
         let counter: Counter = Counter::default();
         assert_eq!(0, counter.inc());
         assert_eq!(1, counter.get());
-    }
-
-    #[test]
-    fn family_series_get_their_created_time_when_first_used() {
-        use crate::metrics::family::Family;
-
-        let family = Family::<Vec<(String, String)>, Counter>::new_with_constructor(|| {
-            Counter::default().with_created(SystemTime::now())
-        });
-        let before = SystemTime::now();
-        let created = family
-            .get_or_create(&vec![("method".to_string(), "GET".to_string())])
-            .created()
-            .unwrap();
-
-        assert!(before <= created && created <= SystemTime::now());
     }
 
     #[cfg(target_has_atomic = "64")]

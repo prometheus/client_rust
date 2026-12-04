@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `encoding::negotiate::negotiate` to choose the exposition format of a response from the `Accept` header of an HTTP request. See [PR 381].
 - Added `encoding::negotiate::MediaType::encode` to encode a `Registry` into an `io::Write` in the negotiated format. See [PR 384].
 - Added `http::ScrapeHandler` to answer scrapes over HTTP: it negotiates the format from the `Accept` header, encodes a `Registry` and returns the status, headers and body to copy into the response of any HTTP framework. See [PR 387].
-- Added `Counter::with_created`, `ConstCounter::with_created` and `Histogram::with_created` to expose the OpenMetrics Created timestamp in the protobuf formats, so ingestors can count the first increments of a new series. Metrics without it encode as before.
+- Added `Counter::with_created`, `ConstCounter::with_created` and `Histogram::with_created` to expose the OpenMetrics Created timestamp in the protobuf formats, so ingestors can count the first increments of a new series. Native histograms now also send `created` (their last reset) in OpenMetrics protobuf; other metrics without it encode as before. See [PR 395].
 
 ### Changed
 
@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [PR 387]: https://github.com/prometheus/client_rust/pull/387
 [PR 389]: https://github.com/prometheus/client_rust/pull/389
 [PR 394]: https://github.com/prometheus/client_rust/pull/394
+[PR 395]: https://github.com/prometheus/client_rust/pull/395
 [Issue 382]: https://github.com/prometheus/client_rust/issues/382
 [Issue 292]: https://github.com/prometheus/client_rust/issues/292
 [zmij]: https://github.com/vitaut/zmij

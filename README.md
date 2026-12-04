@@ -46,6 +46,8 @@ be fixed in the future. Contributions in all forms are most welcome.
 
 - Gauge histogram metric.
 
+- Created timestamps in the OpenMetrics text format.
+
 - Summary metric.
 
 ## Related Libraries

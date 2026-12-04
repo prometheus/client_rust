@@ -72,7 +72,6 @@ pub(crate) struct Inner {
     // TODO: Consider being generic over the bucket length.
     buckets: Vec<(f64, u64)>,
     native: Option<NativeHistogramState>,
-    // Encoded only when set through `with_created`.
     created: Option<SystemTime>,
 }
 

@@ -207,8 +207,7 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &CounterValue,
         _exemplar: Option<&Exemplar<S, ExemplarValue>>,
-        // The Prometheus text format has no created sample at present - must be
-        // optional if enabled in future to prevent extrra series being created.
+        // The Prometheus text format has no created sample.
         _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         self.write_name("")?;
