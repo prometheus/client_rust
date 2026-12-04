@@ -72,6 +72,7 @@ pub(crate) struct Inner {
     // TODO: Consider being generic over the bucket length.
     buckets: Vec<(f64, u64)>,
     native: Option<NativeHistogramState>,
+    created: Option<SystemTime>,
 }
 
 /// Configuration for native histogram buckets.
@@ -183,7 +184,8 @@ struct NativeHistogramState {
     max_buckets: usize,
     min_reset_duration: Option<Duration>,
     max_zero_threshold: f64,
-    created: SystemTime,
+    // Where `min_reset_duration` starts; kept apart from the user-set created time.
+    last_reset: SystemTime,
     scheduled_reset: Option<SystemTime>,
     positive: NativeBuckets,
     negative: NativeBuckets,
@@ -198,7 +200,7 @@ struct NativeHistogramSnapshot {
     zero_count: u64,
     negative: NativeBucketEncoding,
     positive: NativeBucketEncoding,
-    created: SystemTime,
+    last_reset: SystemTime,
 }
 
 #[derive(Debug)]
@@ -213,11 +215,11 @@ struct HistogramSnapshot {
     count: u64,
     buckets: Vec<(f64, u64)>,
     native: Option<NativeHistogramSnapshot>,
+    created: Option<SystemTime>,
 }
 
 impl NativeHistogramState {
     fn new(config: NativeHistogramConfig) -> Self {
-        let created = SystemTime::now();
         Self {
             initial_zero_threshold: config.zero_threshold,
             initial_schema: config.schema,
@@ -227,7 +229,7 @@ impl NativeHistogramState {
             max_buckets: config.max_buckets,
             min_reset_duration: config.min_reset_duration,
             max_zero_threshold: config.max_zero_threshold,
-            created,
+            last_reset: SystemTime::now(),
             scheduled_reset: None,
             positive: Vec::new(),
             negative: Vec::new(),
@@ -250,11 +252,11 @@ impl NativeHistogramState {
         enforce_bucket_limit(self)
     }
 
-    fn reset(&mut self, created: SystemTime) {
+    fn reset(&mut self, now: SystemTime) {
         self.zero_threshold = self.initial_zero_threshold;
         self.zero_count = 0;
         self.schema = self.initial_schema;
-        self.created = created;
+        self.last_reset = now;
         self.scheduled_reset = None;
         self.positive.clear();
         self.negative.clear();
@@ -270,7 +272,7 @@ impl NativeHistogramState {
         if self.scheduled_reset.is_none() {
             self.scheduled_reset = self
                 .min_reset_duration
-                .and_then(|duration| self.created.checked_add(duration));
+                .and_then(|duration| self.last_reset.checked_add(duration));
         }
     }
 
@@ -304,7 +306,7 @@ impl NativeHistogramState {
             zero_count: self.zero_count,
             negative,
             positive,
-            created: self.created,
+            last_reset: self.last_reset,
         })
     }
 }
@@ -333,6 +335,7 @@ impl Histogram {
                     .map(|upper_bound| (upper_bound, 0))
                     .collect(),
                 native: None,
+                created: None,
             })),
         }
     }
@@ -349,6 +352,7 @@ impl Histogram {
                 count: Default::default(),
                 buckets: Vec::new(),
                 native: Some(NativeHistogramState::new(native)),
+                created: None,
             })),
         }
     }
@@ -365,6 +369,25 @@ impl Histogram {
         let histogram = Self::new(buckets);
         histogram.inner.lock().native = Some(NativeHistogramState::new(native));
         histogram
+    }
+
+    /// Expose `created` as the time this [`Histogram`] started observing.
+    /// See [`with_created`](crate::metrics::counter::Counter::with_created)
+    /// for how each format encodes it.
+    ///
+    /// A reset moves the created time to the time of the reset, as the
+    /// OpenMetrics specification requires.
+    ///
+    /// ```
+    /// # use prometheus_client::metrics::histogram::Histogram;
+    /// # use std::time::SystemTime;
+    /// let histogram = Histogram::new([10.0, 100.0])
+    ///     .with_created(SystemTime::now());
+    /// histogram.observe(4.2);
+    /// ```
+    pub fn with_created(self, created: SystemTime) -> Self {
+        self.inner.lock().created = Some(created);
+        self
     }
 
     /// Observe the given value.
@@ -428,6 +451,7 @@ impl Histogram {
             count: inner.count,
             buckets: inner.buckets.clone(),
             native,
+            created: inner.created,
         })
     }
 
@@ -455,12 +479,17 @@ impl Histogram {
                         spans: &native.positive.spans,
                         deltas: &native.positive.deltas,
                     },
-                    created: Some(native.created),
+                    // Native histograms expose their last reset unless opted in.
+                    created: snapshot.created.or(Some(native.last_reset)),
                 },
             ),
-            None => {
-                encoder.encode_histogram(snapshot.sum, snapshot.count, &snapshot.buckets, exemplars)
-            }
+            None => encoder.encode_histogram_with_created(
+                snapshot.sum,
+                snapshot.count,
+                &snapshot.buckets,
+                exemplars,
+                snapshot.created,
+            ),
         }
     }
 }
@@ -554,6 +583,9 @@ fn reset_observations(inner: &mut Inner, created: SystemTime) {
     }
     if let Some(native) = &mut inner.native {
         native.reset(created);
+    }
+    if inner.created.is_some() {
+        inner.created = Some(created);
     }
 }
 
@@ -1190,7 +1222,7 @@ fn enforce_bucket_limit(inner: &mut NativeHistogramState) -> bool {
             .min_reset_duration
             .and_then(|min_reset_duration| {
                 inner
-                    .created
+                    .last_reset
                     .elapsed()
                     .ok()
                     .map(|e| e >= min_reset_duration)
@@ -1618,7 +1650,7 @@ mod tests {
         h.observe(1.0);
         {
             let mut inner = h.inner.lock();
-            inner.native.as_mut().unwrap().created = SystemTime::now() - Duration::from_secs(2);
+            inner.native.as_mut().unwrap().last_reset = SystemTime::now() - Duration::from_secs(2);
         }
         h.observe(2.0);
 
@@ -1631,6 +1663,63 @@ mod tests {
             1,
             native.positive.iter().map(|(_, count)| *count).sum::<u64>()
         );
+    }
+
+    #[test]
+    fn past_created_time_does_not_start_the_reset_timer() {
+        let h = Histogram::new_native(
+            NativeHistogramConfig::with_schema(8)
+                .max_buckets(1)
+                .min_reset_duration(Duration::from_secs(60)),
+        )
+        .with_created(SystemTime::now() - Duration::from_secs(3600));
+        h.observe(1.0);
+        h.observe(2.0);
+
+        assert_eq!(2, h.inner.lock().count);
+    }
+
+    #[test]
+    fn reset_moves_the_created_time_to_the_reset() {
+        let created = SystemTime::now() - Duration::from_secs(60);
+        let h = Histogram::new_native(
+            NativeHistogramConfig::with_schema(8)
+                .max_buckets(1)
+                .min_reset_duration(Duration::from_secs(1)),
+        )
+        .with_created(created);
+        h.observe(1.0);
+        {
+            let mut inner = h.inner.lock();
+            inner.native.as_mut().unwrap().last_reset = SystemTime::now() - Duration::from_secs(2);
+        }
+        let before_reset = SystemTime::now();
+        h.observe(2.0);
+
+        let inner = h.inner.lock();
+        assert_eq!(1, inner.count);
+        assert!(inner.created.unwrap() >= before_reset);
+        assert_eq!(
+            inner.created,
+            Some(inner.native.as_ref().unwrap().last_reset)
+        );
+    }
+
+    #[test]
+    fn reset_leaves_an_unset_created_time_unset() {
+        let h = Histogram::new_native(
+            NativeHistogramConfig::with_schema(8)
+                .max_buckets(1)
+                .min_reset_duration(Duration::from_secs(1)),
+        );
+        h.observe(1.0);
+        {
+            let mut inner = h.inner.lock();
+            inner.native.as_mut().unwrap().last_reset = SystemTime::now() - Duration::from_secs(2);
+        }
+        h.observe(2.0);
+
+        assert_eq!(None, h.inner.lock().created);
     }
 
     #[test]
@@ -2113,7 +2202,7 @@ mod tests {
             max_buckets: 1,
             min_reset_duration: None,
             max_zero_threshold: 1.0,
-            created: SystemTime::now(),
+            last_reset: SystemTime::now(),
             scheduled_reset: None,
             positive: vec![(-10, 2), (0, 1)],
             negative: Vec::new(),

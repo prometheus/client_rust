@@ -325,7 +325,27 @@ impl MetricEncoder<'_> {
         v: &CounterValue,
         exemplar: Option<&Exemplar<S, ExemplarValue>>,
     ) -> Result<(), std::fmt::Error> {
-        for_both_mut!(self, MetricEncoderInner, e, e.encode_counter(v, exemplar))
+        self.encode_counter_with_created(v, exemplar, None)
+    }
+
+    /// Encode a counter with its created time, see
+    /// [`with_created`](crate::metrics::counter::Counter::with_created).
+    pub fn encode_counter_with_created<
+        S: EncodeLabelSet,
+        CounterValue: EncodeCounterValue,
+        ExemplarValue: EncodeExemplarValue,
+    >(
+        &mut self,
+        v: &CounterValue,
+        exemplar: Option<&Exemplar<S, ExemplarValue>>,
+        created: Option<SystemTime>,
+    ) -> Result<(), std::fmt::Error> {
+        for_both_mut!(
+            self,
+            MetricEncoderInner,
+            e,
+            e.encode_counter(v, exemplar, created)
+        )
     }
 
     /// Encode a gauge.
@@ -349,11 +369,24 @@ impl MetricEncoder<'_> {
         buckets: &[(f64, u64)],
         exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
     ) -> Result<(), std::fmt::Error> {
+        self.encode_histogram_with_created(sum, count, buckets, exemplars, None)
+    }
+
+    /// Encode a histogram with its created time, see
+    /// [`with_created`](crate::metrics::counter::Counter::with_created).
+    pub fn encode_histogram_with_created<S: EncodeLabelSet>(
+        &mut self,
+        sum: f64,
+        count: u64,
+        buckets: &[(f64, u64)],
+        exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
+        created: Option<SystemTime>,
+    ) -> Result<(), std::fmt::Error> {
         for_both_mut!(
             self,
             MetricEncoderInner,
             e,
-            e.encode_histogram(sum, count, buckets, exemplars)
+            e.encode_histogram(sum, count, buckets, exemplars, created)
         )
     }
 

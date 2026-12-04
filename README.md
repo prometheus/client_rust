@@ -46,8 +46,7 @@ be fixed in the future. Contributions in all forms are most welcome.
 
 - Gauge histogram metric.
 
-- Allow "A MetricPoint in a Metric with the type [Counter, Histogram] SHOULD have a Timestamp
-  value called Created".
+- Created timestamps in the OpenMetrics text format.
 
 - Summary metric.
 

@@ -47,6 +47,7 @@ use crate::registry::{Prefix, Registry, Unit};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::time::SystemTime;
 
 /// The `Content-Type` of the OpenMetrics text format (version 1.0.0).
 ///
@@ -446,6 +447,8 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &CounterValue,
         exemplar: Option<&Exemplar<S, ExemplarValue>>,
+        // Not encoded: Prometheus stores it as a series unless created-timestamp-zero-ingestion is on.
+        _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         self.write_prefix_name_unit()?;
 
@@ -528,6 +531,7 @@ impl MetricEncoder<'_> {
         count: u64,
         buckets: &[(f64, u64)],
         exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
+        _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         self.write_prefix_name_unit()?;
         self.write_suffix("sum")?;
@@ -593,7 +597,7 @@ impl MetricEncoder<'_> {
             return Err(std::fmt::Error);
         }
 
-        self.encode_histogram(sum, count, buckets, exemplars)
+        self.encode_histogram(sum, count, buckets, exemplars, None)
     }
 
     /// Encode an exemplar for the given metric.
@@ -1111,6 +1115,22 @@ mod tests {
 
         encode(&mut encoded, &registry).unwrap();
 
+        parse_with_python_client(Parser::OpenMetricsParser, &encoded);
+    }
+
+    #[test]
+    fn omits_created_samples() {
+        let created = SystemTime::now();
+        let mut registry = Registry::default();
+        let counter: Counter = Counter::default().with_created(created);
+        registry.register("my_counter", "My counter", counter);
+        let histogram = Histogram::new([1.0]).with_created(created);
+        registry.register("my_histogram", "My histogram", histogram);
+
+        let mut encoded = String::new();
+        encode(&mut encoded, &registry).unwrap();
+
+        assert!(!encoded.contains("_created"));
         parse_with_python_client(Parser::OpenMetricsParser, &encoded);
     }
 

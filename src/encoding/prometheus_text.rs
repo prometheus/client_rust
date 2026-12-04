@@ -34,6 +34,7 @@ use crate::registry::{Prefix, Registry, Unit};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::time::SystemTime;
 
 /// The `Content-Type` of the Prometheus text format (version 0.0.4).
 ///
@@ -206,6 +207,8 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &CounterValue,
         _exemplar: Option<&Exemplar<S, ExemplarValue>>,
+        // The Prometheus text format has no created sample.
+        _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         self.write_name("")?;
         self.write_labels::<NoLabelSet>(None)?;
@@ -262,6 +265,7 @@ impl MetricEncoder<'_> {
         count: u64,
         buckets: &[(f64, u64)],
         _exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
+        _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         let mut cumulative = 0;
         let mut inf_seen = false;
@@ -299,7 +303,7 @@ impl MetricEncoder<'_> {
         exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
         _native: NativeHistogram<'_>,
     ) -> Result<(), std::fmt::Error> {
-        self.encode_histogram(sum, count, buckets, exemplars)
+        self.encode_histogram(sum, count, buckets, exemplars, None)
     }
 
     fn write_name(&mut self, suffix: &str) -> Result<(), std::fmt::Error> {
@@ -754,6 +758,20 @@ mod tests {
             + "f64_gauge 1e+16\n";
 
         assert_eq!(expected, encoded);
+        parse_with_python_client(Parser::PrometheusClientParser, &encoded);
+    }
+
+    #[test]
+    fn omits_created_samples() {
+        let created = std::time::SystemTime::now();
+        let mut registry = Registry::default();
+        let counter: Counter = Counter::default().with_created(created);
+        registry.register("my_counter", "My counter", counter);
+        let histogram = Histogram::new([1.0]).with_created(created);
+        registry.register("my_histogram", "My histogram", histogram);
+
+        let encoded = encode_to_string(&registry);
+        assert!(!encoded.contains("_created"));
         parse_with_python_client(Parser::PrometheusClientParser, &encoded);
     }
 

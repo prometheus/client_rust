@@ -252,6 +252,7 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &CounterValue,
         exemplar: Option<&Exemplar<S, ExemplarValue>>,
+        created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         let mut value = 0.0;
         let mut e = CounterValueEncoder { value: &mut value }.into();
@@ -262,7 +263,7 @@ impl MetricEncoder<'_> {
             counter: Some(prometheus_data_model::Counter {
                 value,
                 exemplar: exemplar.map(TryInto::try_into).transpose()?,
-                start_timestamp: None,
+                start_timestamp: created.map(system_time_to_timestamp).transpose()?,
             }),
             ..Default::default()
         });
@@ -333,6 +334,7 @@ impl MetricEncoder<'_> {
         count: u64,
         buckets: &[(f64, u64)],
         exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
+        created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
         let bucket = classic_buckets(buckets, exemplars)?;
 
@@ -343,7 +345,7 @@ impl MetricEncoder<'_> {
                 sample_count_float: 0.0,
                 sample_sum: sum,
                 bucket,
-                start_timestamp: None,
+                start_timestamp: created.map(system_time_to_timestamp).transpose()?,
                 ..Default::default()
             }),
             ..Default::default()
@@ -640,6 +642,65 @@ mod tests {
 
         let metric = family.metric.first().unwrap();
         assert_eq!(1.0, metric.counter.as_ref().unwrap().value);
+    }
+
+    #[test]
+    fn encode_counter_and_histogram_with_created() {
+        let created = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(1_520_430_000_123);
+        let expected = Some(Timestamp {
+            seconds: 1_520_430_000,
+            nanos: 123_000_000,
+        });
+
+        let mut registry = Registry::default();
+        registry.register(
+            "my_counter",
+            "My counter",
+            Counter::<u64>::default().with_created(created),
+        );
+        registry.register(
+            "my_histogram",
+            "My histogram",
+            Histogram::new([1.0]).with_created(created),
+        );
+
+        let metric_families = encode(&registry).unwrap();
+        let counter = metric_families[0].metric[0].counter.as_ref().unwrap();
+        assert_eq!(expected, counter.start_timestamp);
+        let histogram = metric_families[1].metric[0].histogram.as_ref().unwrap();
+        assert_eq!(expected, histogram.start_timestamp);
+    }
+
+    #[test]
+    fn classic_and_native_histogram_uses_the_created_time() {
+        let created = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_520_430_000);
+        let mut registry = Registry::default();
+        registry.register(
+            "my_histogram",
+            "My histogram",
+            Histogram::new_classic_and_native([1.0], NativeHistogramConfig::with_schema(3))
+                .with_created(created),
+        );
+
+        let metric_families = encode(&registry).unwrap();
+        let histogram = metric_families[0].metric[0].histogram.as_ref().unwrap();
+        assert_eq!(
+            Some(Timestamp {
+                seconds: 1_520_430_000,
+                nanos: 0
+            }),
+            histogram.start_timestamp
+        );
+    }
+
+    #[test]
+    fn counter_without_created_has_no_start_timestamp() {
+        let mut registry = Registry::default();
+        registry.register("my_counter", "My counter", Counter::<u64>::default());
+
+        let metric_families = encode(&registry).unwrap();
+        let counter = metric_families[0].metric[0].counter.as_ref().unwrap();
+        assert_eq!(None, counter.start_timestamp);
     }
 
     #[test]
