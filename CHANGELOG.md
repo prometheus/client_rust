@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Encoding a metric family now panics when two entries encode to the same labels
   and debug assertions are enabled. The panic message includes the duplicate labels.
   The check is disabled in release builds without debug assertions. See [Issue 382].
+- Improved text encoding performance for histograms by encoding their const and
+  family labels once instead of once per line. In the OpenMetrics text format,
+  family labels are now written before the histogram `le` label and before info
+  labels, matching the Prometheus text format, e.g.
+  `{region="eu",method="GET",le="1.0"}` instead of
+  `{region="eu",le="1.0",method="GET"}`. See [PR 380].
 
 ### Fixed
 
@@ -36,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The OpenMetrics text encoder now adds the `le="+Inf"` bucket when a histogram's buckets lack one, as the Prometheus text encoder does. See [PR 394].
 
 [PR 369]: https://github.com/prometheus/client_rust/pull/369
+[PR 380]: https://github.com/prometheus/client_rust/pull/380
 [PR 381]: https://github.com/prometheus/client_rust/pull/381
 [PR 384]: https://github.com/prometheus/client_rust/pull/384
 [PR 387]: https://github.com/prometheus/client_rust/pull/387

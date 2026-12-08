@@ -152,7 +152,10 @@ where
     W: Write,
 {
     let mut buffer = TextBuf::new_buffer();
-    registry.encode(&mut DescriptorEncoder::new(TextBuf::new(&mut buffer, writer)).into())?;
+    let mut encoded_labels = EncodedLabels::default();
+    registry.encode(
+        &mut DescriptorEncoder::new(TextBuf::new(&mut buffer, writer), &mut encoded_labels).into(),
+    )?;
     writer.write_str(&buffer)
 }
 
@@ -282,6 +285,7 @@ where
 
 pub(crate) struct DescriptorEncoder<'a> {
     writer: TextBuf<'a>,
+    encoded_labels: &'a mut EncodedLabels,
     prefix: Option<&'a Prefix>,
     labels: &'a [(Cow<'static, str>, Cow<'static, str>)],
 }
@@ -293,9 +297,13 @@ impl std::fmt::Debug for DescriptorEncoder<'_> {
 }
 
 impl<'a> DescriptorEncoder<'a> {
-    pub(crate) fn new(writer: TextBuf<'a>) -> DescriptorEncoder<'a> {
+    pub(crate) fn new(
+        writer: TextBuf<'a>,
+        encoded_labels: &'a mut EncodedLabels,
+    ) -> DescriptorEncoder<'a> {
         DescriptorEncoder {
             writer,
+            encoded_labels,
             prefix: Default::default(),
             labels: Default::default(),
         }
@@ -310,6 +318,7 @@ impl<'a> DescriptorEncoder<'a> {
             prefix,
             labels,
             writer: self.writer.reborrow(),
+            encoded_labels: &mut *self.encoded_labels,
         }
     }
 
@@ -394,9 +403,12 @@ impl<'a> DescriptorEncoder<'a> {
 
         Ok(MetricEncoder {
             writer: self.writer.reborrow(),
-            prefix: self.prefix,
-            name,
-            unit,
+            encoded_labels: &mut *self.encoded_labels,
+            name: MetricName {
+                prefix: self.prefix,
+                name,
+                unit,
+            },
             const_labels: self.labels,
             family_labels: None,
         })
@@ -414,9 +426,9 @@ impl<'a> DescriptorEncoder<'a> {
 // TODO: Alternative solutions to the above are very much appreciated.
 pub(crate) struct MetricEncoder<'a> {
     writer: TextBuf<'a>,
-    prefix: Option<&'a Prefix>,
-    name: &'a str,
-    unit: Option<&'a Unit>,
+    /// Reused across histograms to cache their const and family labels.
+    encoded_labels: &'a mut EncodedLabels,
+    name: MetricName<'a>,
     const_labels: &'a [(Cow<'static, str>, Cow<'static, str>)],
     family_labels: Option<&'a dyn super::EncodeLabelSet>,
 }
@@ -429,9 +441,9 @@ impl std::fmt::Debug for MetricEncoder<'_> {
         })?;
 
         f.debug_struct("Encoder")
-            .field("name", &self.name)
-            .field("prefix", &self.prefix)
-            .field("unit", &self.unit)
+            .field("name", &self.name.name)
+            .field("prefix", &self.name.prefix)
+            .field("unit", &self.name.unit)
             .field("const_labels", &self.const_labels)
             .field("labels", &labels.as_str())
             .finish()
@@ -464,7 +476,7 @@ impl MetricEncoder<'_> {
         )?;
 
         if let Some(exemplar) = exemplar {
-            self.encode_exemplar(exemplar)?;
+            Self::encode_exemplar(self.writer.reborrow(), exemplar)?;
         }
 
         self.newline()?;
@@ -517,9 +529,8 @@ impl MetricEncoder<'_> {
 
         Ok(MetricEncoder {
             writer: self.writer.reborrow(),
-            prefix: self.prefix,
+            encoded_labels: &mut *self.encoded_labels,
             name: self.name,
-            unit: self.unit,
             const_labels: self.const_labels,
             family_labels: Some(label_set),
         })
@@ -533,53 +544,81 @@ impl MetricEncoder<'_> {
         exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
         _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
-        self.write_prefix_name_unit()?;
-        self.write_suffix("sum")?;
-        self.encode_labels::<NoLabelSet>(None)?;
-        self.writer.write_str(" ")?;
-        self.writer.write_str(zmij::Buffer::new().format(sum))?;
-        self.newline()?;
+        // Encode the const and family labels once and reuse them for every
+        // line. Borrow the fields separately, so the cached labels can be read
+        // while writing.
+        let Self {
+            writer,
+            encoded_labels,
+            name,
+            const_labels,
+            family_labels,
+        } = self;
+        encoded_labels.fill(const_labels, *family_labels)?;
+        Self::write_histogram_lines(
+            writer.reborrow(),
+            *name,
+            encoded_labels,
+            sum,
+            count,
+            buckets,
+            exemplars,
+        )
+    }
 
-        self.write_prefix_name_unit()?;
-        self.write_suffix("count")?;
-        self.encode_labels::<NoLabelSet>(None)?;
-        self.writer.write_str(" ")?;
-        self.writer.write_str(itoa::Buffer::new().format(count))?;
-        self.newline()?;
+    /// Writes the `_sum`, `_count` and bucket lines of a histogram whose
+    /// const and family labels are encoded in `labels`.
+    fn write_histogram_lines<S: EncodeLabelSet>(
+        mut writer: TextBuf<'_>,
+        name: MetricName<'_>,
+        labels: &EncodedLabels,
+        sum: f64,
+        count: u64,
+        buckets: &[(f64, u64)],
+        exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
+    ) -> Result<(), std::fmt::Error> {
+        name.write(&mut writer, "_sum")?;
+        Self::write_labels_raw::<NoLabelSet>(writer.reborrow(), labels, None)?;
+        writer.write_str(" ")?;
+        writer.write_str(zmij::Buffer::new().format(sum))?;
+        writer.write_str("\n")?;
+
+        name.write(&mut writer, "_count")?;
+        Self::write_labels_raw::<NoLabelSet>(writer.reborrow(), labels, None)?;
+        writer.write_str(" ")?;
+        writer.write_str(itoa::Buffer::new().format(count))?;
+        writer.write_str("\n")?;
 
         let mut cummulative = 0;
         let mut inf_seen = false;
         for (i, (upper_bound, count)) in buckets.iter().enumerate() {
             cummulative += count;
 
-            self.write_prefix_name_unit()?;
-            self.write_suffix("bucket")?;
+            name.write(&mut writer, "_bucket")?;
 
             if *upper_bound == f64::INFINITY {
                 inf_seen = true;
-                self.encode_labels(Some(&[("le", "+Inf")]))?;
+                Self::write_labels_raw(writer.reborrow(), labels, Some(&[("le", "+Inf")]))?;
             } else {
-                self.encode_labels(Some(&[("le", *upper_bound)]))?;
+                Self::write_labels_raw(writer.reborrow(), labels, Some(&[("le", *upper_bound)]))?;
             }
 
-            self.writer.write_str(" ")?;
-            self.writer
-                .write_str(itoa::Buffer::new().format(cummulative))?;
+            writer.write_str(" ")?;
+            writer.write_str(itoa::Buffer::new().format(cummulative))?;
 
             if let Some(exemplar) = exemplars.and_then(|e| e.get(&i)) {
-                self.encode_exemplar(exemplar)?
+                Self::encode_exemplar(writer.reborrow(), exemplar)?
             }
 
-            self.newline()?;
+            writer.write_str("\n")?;
         }
 
         if !inf_seen {
-            self.write_prefix_name_unit()?;
-            self.write_suffix("bucket")?;
-            self.encode_labels(Some(&[("le", "+Inf")]))?;
-            self.writer.write_str(" ")?;
-            self.writer.write_str(itoa::Buffer::new().format(count))?;
-            self.newline()?;
+            name.write(&mut writer, "_bucket")?;
+            Self::write_labels_raw(writer.reborrow(), labels, Some(&[("le", "+Inf")]))?;
+            writer.write_str(" ")?;
+            writer.write_str(itoa::Buffer::new().format(count))?;
+            writer.write_str("\n")?;
         }
 
         Ok(())
@@ -602,26 +641,21 @@ impl MetricEncoder<'_> {
 
     /// Encode an exemplar for the given metric.
     fn encode_exemplar<S: EncodeLabelSet, V: EncodeExemplarValue>(
-        &mut self,
+        mut writer: TextBuf<'_>,
         exemplar: &Exemplar<S, V>,
     ) -> Result<(), std::fmt::Error> {
-        self.writer.write_str(" # {")?;
-        LabelList::new("").encode(self.writer.reborrow(), &exemplar.label_set)?;
-        self.writer.write_str("} ")?;
+        writer.write_str(" # {")?;
+        LabelList::new("").encode(writer.reborrow(), &exemplar.label_set)?;
+        writer.write_str("} ")?;
         exemplar.value.encode(
             ExemplarValueEncoder {
-                writer: self.writer.reborrow(),
+                writer: writer.reborrow(),
             }
             .into(),
         )?;
         if let Some(timestamp) = exemplar.timestamp {
-            self.writer.write_char(' ')?;
-            timestamp.encode(
-                ExemplarValueEncoder {
-                    writer: self.writer.reborrow(),
-                }
-                .into(),
-            )?;
+            writer.write_char(' ')?;
+            timestamp.encode(ExemplarValueEncoder { writer }.into())?;
         }
         Ok(())
     }
@@ -630,17 +664,7 @@ impl MetricEncoder<'_> {
         self.writer.write_str("\n")
     }
     fn write_prefix_name_unit(&mut self) -> Result<(), std::fmt::Error> {
-        if let Some(prefix) = self.prefix {
-            self.writer.write_str(prefix.as_str())?;
-            self.writer.write_str("_")?;
-        }
-        self.writer.write_str(self.name)?;
-        if let Some(unit) = self.unit {
-            self.writer.write_str("_")?;
-            self.writer.write_str(unit.as_str())?;
-        }
-
-        Ok(())
+        self.name.write(&mut self.writer, "")
     }
 
     fn write_suffix(&mut self, suffix: &'static str) -> Result<(), std::fmt::Error> {
@@ -650,21 +674,58 @@ impl MetricEncoder<'_> {
         Ok(())
     }
 
-    // TODO: Consider caching the encoded labels for Histograms as they stay the
-    // same but are currently encoded multiple times.
     fn encode_labels<S: EncodeLabelSet>(
         &mut self,
         additional_labels: Option<&S>,
     ) -> Result<(), std::fmt::Error> {
         let mut list = LabelList::new("{");
         list.encode(self.writer.reborrow(), &self.const_labels)?;
-        if let Some(labels) = additional_labels {
-            list.encode(self.writer.reborrow(), labels)?;
-        }
         if let Some(labels) = self.family_labels {
             list.encode(self.writer.reborrow(), labels)?;
         }
+        if let Some(labels) = additional_labels {
+            list.encode(self.writer.reborrow(), labels)?;
+        }
         list.finish(self.writer.reborrow(), "}")
+    }
+
+    /// Like [`Self::encode_labels`], but with the const and family labels
+    /// replaced by `cached`, which encodes them once for many lines.
+    fn write_labels_raw<S: EncodeLabelSet>(
+        mut writer: TextBuf<'_>,
+        cached: &EncodedLabels,
+        additional_labels: Option<&S>,
+    ) -> Result<(), std::fmt::Error> {
+        let mut list = LabelList::new("{");
+        list.encode_raw(writer.reborrow(), cached)?;
+        if let Some(labels) = additional_labels {
+            list.encode(writer.reborrow(), labels)?;
+        }
+        list.finish(writer, "}")
+    }
+}
+
+/// The parts of a metric's name: `[prefix_]name[_unit]`.
+#[derive(Debug, Clone, Copy)]
+struct MetricName<'a> {
+    prefix: Option<&'a Prefix>,
+    name: &'a str,
+    unit: Option<&'a Unit>,
+}
+
+impl MetricName<'_> {
+    /// Writes the name followed by `suffix`, e.g. `"_bucket"` (or `""`).
+    fn write(self, writer: &mut TextBuf<'_>, suffix: &str) -> Result<(), std::fmt::Error> {
+        if let Some(prefix) = self.prefix {
+            writer.write_str(prefix.as_str())?;
+            writer.write_str("_")?;
+        }
+        writer.write_str(self.name)?;
+        if let Some(unit) = self.unit {
+            writer.write_str("_")?;
+            writer.write_str(unit.as_str())?;
+        }
+        writer.write_str(suffix)
     }
 }
 
@@ -772,6 +833,24 @@ impl LabelList {
         labels.encode(&mut LabelSetEncoder::new(writer.reborrow(), self).into())
     }
 
+    /// Append the labels pre-encoded in `encoded`.
+    pub(crate) fn encode_raw(
+        &mut self,
+        mut writer: TextBuf<'_>,
+        encoded: &EncodedLabels,
+    ) -> Result<(), std::fmt::Error> {
+        let encoded = encoded.buf.as_str();
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        let separator = if self.written { "," } else { self.open };
+        self.written = true;
+        if !separator.is_empty() {
+            writer.write_str(separator)?;
+        }
+        writer.write_str(encoded)
+    }
+
     /// Write `close` if at least one label has been written.
     pub(crate) fn finish(
         self,
@@ -782,6 +861,51 @@ impl LabelList {
             writer.write_str(close)?;
         }
         Ok(())
+    }
+}
+
+/// Const and family labels encoded once as a `k="v",...` sequence (without
+/// braces), so they can be spliced into many label lists via
+/// [`LabelList::encode_raw`].
+///
+/// The fields are private to this module and only [`EncodedLabels::fill`]
+/// writes them, so the contents always come from a [`LabelList`]: escaped and
+/// well formed. Other encoders can pass an `EncodedLabels` around, but can't
+/// fill one with arbitrary text.
+#[derive(Debug, Default)]
+pub(crate) struct EncodedLabels {
+    buf: String,
+    /// Buffer of the [`TextBuf`] that writes into `buf`. It's always empty
+    /// between calls and kept only to reuse its allocation.
+    staging: String,
+}
+
+impl EncodedLabels {
+    /// Replaces the contents with `const_labels` followed by `family_labels`.
+    pub(crate) fn fill(
+        &mut self,
+        const_labels: &[(Cow<'static, str>, Cow<'static, str>)],
+        family_labels: Option<&dyn EncodeLabelSet>,
+    ) -> Result<(), std::fmt::Error> {
+        self.buf.clear();
+        let mut list = LabelList::new("");
+        let mut text = TextBuf::new(&mut self.staging, &mut self.buf);
+        let result =
+            list.encode(text.reborrow(), &const_labels)
+                .and_then(|()| match family_labels {
+                    Some(labels) => list.encode(text, labels),
+                    None => Ok(()),
+                });
+        // `TextBuf` only flushes `staging` into `buf` once it is large, so
+        // append the rest here.
+        self.buf.push_str(&self.staging);
+        self.staging.clear();
+        result
+    }
+
+    #[cfg(test)]
+    fn as_str(&self) -> &str {
+        &self.buf
     }
 }
 
@@ -962,6 +1086,129 @@ mod tests {
 
         sink.push_str(&buf);
         assert_eq!(writes.concat(), sink);
+    }
+
+    const NO_LABELS: [(&str, &str); 0] = [];
+
+    fn encode_list(f: impl FnOnce(&mut LabelList, TextBuf<'_>) -> Result<(), Error>) -> String {
+        TextBuf::encode_to_string(|mut buf| {
+            let mut list = LabelList::new("{");
+            f(&mut list, buf.reborrow())?;
+            list.finish(buf, "}")
+        })
+        .unwrap()
+    }
+
+    /// Fills a fresh [`EncodedLabels`] with `const_labels` and `family_labels`.
+    fn encoded_labels(
+        const_labels: &[(&'static str, &'static str)],
+        family_labels: Option<&dyn EncodeLabelSet>,
+    ) -> EncodedLabels {
+        let const_labels: Vec<_> = const_labels
+            .iter()
+            .map(|(k, v)| (Cow::Borrowed(*k), Cow::Borrowed(*v)))
+            .collect();
+        let mut encoded = EncodedLabels::default();
+        encoded.fill(&const_labels, family_labels).unwrap();
+        encoded
+    }
+
+    #[test]
+    fn encode_raw_empty_writes_nothing() {
+        let empty = encoded_labels(&[], None);
+        let encoded = encode_list(|list, buf| list.encode_raw(buf, &empty));
+        assert_eq!("", encoded);
+    }
+
+    #[test]
+    fn encode_raw_only() {
+        let a = encoded_labels(&[("a", "1")], None);
+        let encoded = encode_list(|list, buf| list.encode_raw(buf, &a));
+        assert_eq!(r#"{a="1"}"#, encoded);
+    }
+
+    #[test]
+    fn encode_raw_after_structured_labels() {
+        let bc = encoded_labels(&[("b", "2"), ("c", "3")], None);
+        let encoded = encode_list(|list, mut buf| {
+            list.encode(buf.reborrow(), &[("a", "1")])?;
+            list.encode_raw(buf, &bc)
+        });
+        assert_eq!(r#"{a="1",b="2",c="3"}"#, encoded);
+    }
+
+    #[test]
+    fn encode_raw_before_structured_labels() {
+        let a = encoded_labels(&[("a", "1")], None);
+        let encoded = encode_list(|list, mut buf| {
+            list.encode_raw(buf.reborrow(), &a)?;
+            list.encode(buf, &[("b", "2")])
+        });
+        assert_eq!(r#"{a="1",b="2"}"#, encoded);
+    }
+
+    #[test]
+    fn encode_raw_twice() {
+        let a = encoded_labels(&[("a", "1")], None);
+        let empty = encoded_labels(&[], None);
+        let b = encoded_labels(&[("b", "2")], None);
+        let encoded = encode_list(|list, mut buf| {
+            list.encode_raw(buf.reborrow(), &a)?;
+            list.encode_raw(buf.reborrow(), &empty)?;
+            list.encode_raw(buf, &b)
+        });
+        assert_eq!(r#"{a="1",b="2"}"#, encoded);
+    }
+
+    #[test]
+    fn encoded_labels_joins_const_and_family_labels() {
+        let encoded = encoded_labels(&[("a", "1")], Some(&[("b", "2")]));
+        assert_eq!(r#"a="1",b="2""#, encoded.as_str());
+    }
+
+    #[test]
+    fn encoded_labels_skips_empty_const_labels() {
+        let encoded = encoded_labels(&[], Some(&[("a", "1")]));
+        assert_eq!(r#"a="1""#, encoded.as_str());
+    }
+
+    #[test]
+    fn encoded_labels_skips_empty_family_labels() {
+        let encoded = encoded_labels(&[("a", "1")], Some(&NO_LABELS));
+        assert_eq!(r#"a="1""#, encoded.as_str());
+    }
+
+    #[test]
+    fn encoded_labels_empty() {
+        let encoded = encoded_labels(&[], Some(&NO_LABELS));
+        assert_eq!("", encoded.as_str());
+    }
+
+    #[test]
+    fn encoded_labels_escapes_values() {
+        let cached = encoded_labels(&[], Some(&[("a", "x\"\n")]));
+        assert_eq!(r#"a="x\"\n""#, cached.as_str());
+
+        let encoded = encode_list(|list, buf| list.encode_raw(buf, &cached));
+        assert_eq!(r#"{a="x\"\n"}"#, encoded);
+    }
+
+    #[test]
+    fn encoded_labels_fill_replaces_previous_contents() {
+        let mut encoded = encoded_labels(&[("a", "1")], Some(&[("b", "2")]));
+        encoded.fill(&[], Some(&[("c", "3")])).unwrap();
+        assert_eq!(r#"c="3""#, encoded.as_str());
+        encoded.fill(&[], None).unwrap();
+        assert_eq!("", encoded.as_str());
+    }
+
+    #[test]
+    fn encoded_labels_keep_order_past_flush_threshold() {
+        let value = "v".repeat(2 * FLUSH_THRESHOLD);
+        let family = [("big", value.as_str()), ("last", "z")];
+        let encoded = encoded_labels(&[("first", "a")], Some(&family));
+        let expected = format!(r#"first="a",big="{value}",last="z""#);
+        assert_eq!(expected, encoded.as_str());
     }
 
     #[test]
@@ -1303,6 +1550,103 @@ mod tests {
         let expected = "# HELP my_info_metric My info metric.\n".to_owned()
             + "# TYPE my_info_metric info\n"
             + "my_info_metric_info{env=\"prod\"} 1\n"
+            + "# EOF\n";
+        assert_eq!(expected, encoded);
+
+        parse_with_python_client(Parser::OpenMetricsParser, &encoded);
+    }
+
+    #[test]
+    fn encode_info_with_const_and_family_labels() {
+        let mut registry = Registry::default();
+        let sub_registry =
+            registry.sub_registry_with_label((Cow::Borrowed("region"), Cow::Borrowed("eu")));
+        let infos =
+            Family::<Vec<(String, String)>, Info<Vec<(String, String)>>, _>::new_with_constructor(
+                || Info::new(vec![("version".to_string(), "1.2".to_string())]),
+            );
+        sub_registry.register("my_info_metric", "My info metric", infos.clone());
+        let _ = infos.get_or_create(&vec![("method".to_string(), "GET".to_string())]);
+
+        let mut encoded = String::new();
+        encode(&mut encoded, &registry).unwrap();
+
+        let expected = "# HELP my_info_metric My info metric.\n".to_owned()
+            + "# TYPE my_info_metric info\n"
+            + "my_info_metric_info{region=\"eu\",method=\"GET\",version=\"1.2\"} 1\n"
+            + "# EOF\n";
+        assert_eq!(expected, encoded);
+
+        parse_with_python_client(Parser::OpenMetricsParser, &encoded);
+    }
+
+    #[test]
+    fn encode_histogram_with_const_and_family_labels() {
+        let mut registry = Registry::default();
+        let sub_registry =
+            registry.sub_registry_with_label((Cow::Borrowed("region"), Cow::Borrowed("eu")));
+        let histograms = Family::<Vec<(String, String)>, Histogram>::new_with_constructor(|| {
+            Histogram::new([1.0])
+        });
+        sub_registry.register("my_histogram", "My histogram", histograms.clone());
+        histograms
+            .get_or_create(&vec![("path".to_string(), "a\"b\\c\nd".to_string())])
+            .observe(2.0);
+
+        let mut encoded = String::new();
+        encode(&mut encoded, &registry).unwrap();
+
+        let labels = r#"region="eu",path="a\"b\\c\nd""#;
+        let expected = "# HELP my_histogram My histogram.\n".to_owned()
+            + "# TYPE my_histogram histogram\n"
+            + &format!("my_histogram_sum{{{labels}}} 2.0\n")
+            + &format!("my_histogram_count{{{labels}}} 1\n")
+            + &format!("my_histogram_bucket{{{labels},le=\"1.0\"}} 0\n")
+            + &format!("my_histogram_bucket{{{labels},le=\"+Inf\"}} 1\n")
+            + "# EOF\n";
+        assert_eq!(expected, encoded);
+
+        parse_with_python_client(Parser::OpenMetricsParser, &encoded);
+    }
+
+    #[test]
+    fn encode_consecutive_histograms_with_different_labels() {
+        let mut registry = Registry::default();
+        let first = Histogram::new([1.0]);
+        registry
+            .sub_registry_with_label((Cow::Borrowed("a"), Cow::Borrowed("1")))
+            .register("first", "First", first.clone());
+        let second = Histogram::new([1.0]);
+        registry
+            .sub_registry_with_label((Cow::Borrowed("b"), Cow::Borrowed("2")))
+            .register("second", "Second", second.clone());
+        let third = Histogram::new([1.0]);
+        registry.register("third", "Third", third.clone());
+        first.observe(0.5);
+        second.observe(0.5);
+        third.observe(0.5);
+
+        let mut encoded = String::new();
+        encode(&mut encoded, &registry).unwrap();
+
+        let expected = "# HELP third Third.\n".to_owned()
+            + "# TYPE third histogram\n"
+            + "third_sum 0.5\n"
+            + "third_count 1\n"
+            + "third_bucket{le=\"1.0\"} 1\n"
+            + "third_bucket{le=\"+Inf\"} 1\n"
+            + "# HELP first First.\n"
+            + "# TYPE first histogram\n"
+            + "first_sum{a=\"1\"} 0.5\n"
+            + "first_count{a=\"1\"} 1\n"
+            + "first_bucket{a=\"1\",le=\"1.0\"} 1\n"
+            + "first_bucket{a=\"1\",le=\"+Inf\"} 1\n"
+            + "# HELP second Second.\n"
+            + "# TYPE second histogram\n"
+            + "second_sum{b=\"2\"} 0.5\n"
+            + "second_count{b=\"2\"} 1\n"
+            + "second_bucket{b=\"2\",le=\"1.0\"} 1\n"
+            + "second_bucket{b=\"2\",le=\"+Inf\"} 1\n"
             + "# EOF\n";
         assert_eq!(expected, encoded);
 
