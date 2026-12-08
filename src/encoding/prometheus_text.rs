@@ -22,7 +22,7 @@
 //! assert_eq!(expected, buffer);
 //! ```
 
-use crate::encoding::text::{LabelList, TextBuf};
+use crate::encoding::text::{EncodedLabels, LabelList, TextBuf};
 use crate::encoding::{
     EncodeExemplarValue, EncodeLabelSet, EncodeLabelValue, LabelValueEncoder, NativeHistogram,
     NoLabelSet,
@@ -65,12 +65,16 @@ where
     W: Write,
 {
     let mut buffer = TextBuf::new_buffer();
-    registry.encode(&mut DescriptorEncoder::new(TextBuf::new(&mut buffer, writer)).into())?;
+    let mut encoded_labels = EncodedLabels::default();
+    registry.encode(
+        &mut DescriptorEncoder::new(TextBuf::new(&mut buffer, writer), &mut encoded_labels).into(),
+    )?;
     writer.write_str(&buffer)
 }
 
 pub(crate) struct DescriptorEncoder<'a> {
     writer: TextBuf<'a>,
+    encoded_labels: &'a mut EncodedLabels,
     prefix: Option<&'a Prefix>,
     labels: &'a [(Cow<'static, str>, Cow<'static, str>)],
 }
@@ -82,9 +86,13 @@ impl std::fmt::Debug for DescriptorEncoder<'_> {
 }
 
 impl<'a> DescriptorEncoder<'a> {
-    pub(crate) fn new(writer: TextBuf<'a>) -> DescriptorEncoder<'a> {
+    pub(crate) fn new(
+        writer: TextBuf<'a>,
+        encoded_labels: &'a mut EncodedLabels,
+    ) -> DescriptorEncoder<'a> {
         DescriptorEncoder {
             writer,
+            encoded_labels,
             prefix: Default::default(),
             labels: Default::default(),
         }
@@ -99,6 +107,7 @@ impl<'a> DescriptorEncoder<'a> {
             prefix,
             labels,
             writer: self.writer.reborrow(),
+            encoded_labels: &mut *self.encoded_labels,
         }
     }
 
@@ -144,10 +153,13 @@ impl<'a> DescriptorEncoder<'a> {
     ) -> MetricEncoder<'s> {
         MetricEncoder {
             writer: self.writer.reborrow(),
-            prefix: self.prefix,
-            name,
-            unit,
-            metric_type,
+            encoded_labels: &mut *self.encoded_labels,
+            name: MetricName {
+                prefix: self.prefix,
+                name,
+                unit,
+                metric_type,
+            },
             const_labels: self.labels,
             family_labels: None,
         }
@@ -172,10 +184,9 @@ impl<'a> DescriptorEncoder<'a> {
 
 pub(crate) struct MetricEncoder<'a> {
     writer: TextBuf<'a>,
-    prefix: Option<&'a Prefix>,
-    name: &'a str,
-    unit: Option<&'a Unit>,
-    metric_type: MetricType,
+    /// Reused across histograms to cache their const and family labels.
+    encoded_labels: &'a mut EncodedLabels,
+    name: MetricName<'a>,
     const_labels: &'a [(Cow<'static, str>, Cow<'static, str>)],
     family_labels: Option<&'a dyn EncodeLabelSet>,
 }
@@ -188,10 +199,10 @@ impl std::fmt::Debug for MetricEncoder<'_> {
         })?;
 
         f.debug_struct("Encoder")
-            .field("name", &self.name)
-            .field("prefix", &self.prefix)
-            .field("unit", &self.unit)
-            .field("metric_type", &self.metric_type.as_str())
+            .field("name", &self.name.name)
+            .field("prefix", &self.name.prefix)
+            .field("unit", &self.name.unit)
+            .field("metric_type", &self.name.metric_type.as_str())
             .field("const_labels", &self.const_labels)
             .field("labels", &labels.as_str())
             .finish()
@@ -250,10 +261,8 @@ impl MetricEncoder<'_> {
 
         Ok(MetricEncoder {
             writer: self.writer.reborrow(),
-            prefix: self.prefix,
+            encoded_labels: &mut *self.encoded_labels,
             name: self.name,
-            unit: self.unit,
-            metric_type: self.metric_type,
             const_labels: self.const_labels,
             family_labels: Some(label_set),
         })
@@ -267,32 +276,66 @@ impl MetricEncoder<'_> {
         _exemplars: Option<&HashMap<usize, Exemplar<S, f64>>>,
         _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
+        // Encode the const and family labels once and reuse them for every
+        // line. Borrow the fields separately, so the cached labels can be read
+        // while writing.
+        let Self {
+            writer,
+            encoded_labels,
+            name,
+            const_labels,
+            family_labels,
+        } = self;
+        encoded_labels.fill(const_labels, *family_labels)?;
+        Self::write_histogram_lines(
+            writer.reborrow(),
+            *name,
+            encoded_labels,
+            sum,
+            count,
+            buckets,
+        )
+    }
+
+    /// Writes the bucket, `_sum` and `_count` lines of a histogram whose
+    /// const and family labels are encoded in `labels`.
+    fn write_histogram_lines(
+        mut writer: TextBuf<'_>,
+        name: MetricName<'_>,
+        labels: &EncodedLabels,
+        sum: f64,
+        count: u64,
+        buckets: &[(f64, u64)],
+    ) -> Result<(), std::fmt::Error> {
         let mut cumulative = 0;
         let mut inf_seen = false;
         for (upper_bound, count) in buckets {
             cumulative += count;
-            self.write_name("_bucket")?;
+            name.write(&mut writer, "_bucket")?;
             inf_seen |= *upper_bound == f64::INFINITY;
-            self.write_labels(Some(&[("le", GoFloat(*upper_bound))]))?;
-            self.write_u64(cumulative)?;
+            Self::write_labels_raw(
+                writer.reborrow(),
+                labels,
+                Some(&[("le", GoFloat(*upper_bound))]),
+            )?;
+            write_u64(&mut writer, cumulative)?;
         }
 
         if !inf_seen {
-            self.write_name("_bucket")?;
-            self.write_labels(Some(&[("le", "+Inf")]))?;
-            self.write_u64(count)?;
+            name.write(&mut writer, "_bucket")?;
+            Self::write_labels_raw(writer.reborrow(), labels, Some(&[("le", "+Inf")]))?;
+            write_u64(&mut writer, count)?;
         }
 
-        self.write_name("_sum")?;
-        self.write_labels::<NoLabelSet>(None)?;
-        self.writer.write_str(" ")?;
-        self.writer
-            .write_str(format_float(&mut zmij::Buffer::new(), sum))?;
-        self.writer.write_str("\n")?;
+        name.write(&mut writer, "_sum")?;
+        Self::write_labels_raw::<NoLabelSet>(writer.reborrow(), labels, None)?;
+        writer.write_str(" ")?;
+        writer.write_str(format_float(&mut zmij::Buffer::new(), sum))?;
+        writer.write_str("\n")?;
 
-        self.write_name("_count")?;
-        self.write_labels::<NoLabelSet>(None)?;
-        self.write_u64(count)
+        name.write(&mut writer, "_count")?;
+        Self::write_labels_raw::<NoLabelSet>(writer.reborrow(), labels, None)?;
+        write_u64(&mut writer, count)
     }
 
     pub fn encode_histogram_with_native<S: EncodeLabelSet>(
@@ -307,21 +350,7 @@ impl MetricEncoder<'_> {
     }
 
     fn write_name(&mut self, suffix: &str) -> Result<(), std::fmt::Error> {
-        if let Some(prefix) = self.prefix {
-            self.writer.write_str(prefix.as_str())?;
-            self.writer.write_str("_")?;
-        }
-        self.writer.write_str(self.name)?;
-        if let Some(unit) = self.unit {
-            self.writer.write_str("_")?;
-            self.writer.write_str(unit.as_str())?;
-        }
-        match self.metric_type {
-            MetricType::Counter => self.writer.write_str("_total")?,
-            MetricType::Info => self.writer.write_str("_info")?,
-            MetricType::Gauge | MetricType::Histogram | MetricType::Unknown => {}
-        }
-        self.writer.write_str(suffix)
+        self.name.write(&mut self.writer, suffix)
     }
 
     fn write_labels<S: EncodeLabelSet>(
@@ -339,10 +368,57 @@ impl MetricEncoder<'_> {
         list.finish(self.writer.reborrow(), "}")
     }
 
-    fn write_u64(&mut self, v: u64) -> Result<(), std::fmt::Error> {
-        self.writer.write_str(" ")?;
-        self.writer.write_str(itoa::Buffer::new().format(v))?;
-        self.writer.write_str("\n")
+    /// Like [`Self::write_labels`], but with the const and family labels
+    /// replaced by `cached`, which encodes them once for many lines.
+    fn write_labels_raw<S: EncodeLabelSet>(
+        mut writer: TextBuf<'_>,
+        cached: &EncodedLabels,
+        additional_labels: Option<&S>,
+    ) -> Result<(), std::fmt::Error> {
+        let mut list = LabelList::new("{");
+        list.encode_raw(writer.reborrow(), cached)?;
+        if let Some(labels) = additional_labels {
+            list.encode(writer.reborrow(), labels)?;
+        }
+        list.finish(writer, "}")
+    }
+}
+
+/// Writes ` v` and ends the line.
+fn write_u64(writer: &mut TextBuf<'_>, v: u64) -> Result<(), std::fmt::Error> {
+    writer.write_str(" ")?;
+    writer.write_str(itoa::Buffer::new().format(v))?;
+    writer.write_str("\n")
+}
+
+/// The parts of a metric's name: `[prefix_]name[_unit]`, plus the suffix the
+/// Prometheus text format adds for counters and infos.
+#[derive(Debug, Clone, Copy)]
+struct MetricName<'a> {
+    prefix: Option<&'a Prefix>,
+    name: &'a str,
+    unit: Option<&'a Unit>,
+    metric_type: MetricType,
+}
+
+impl MetricName<'_> {
+    /// Writes the name followed by `suffix`, e.g. `"_bucket"` (or `""`).
+    fn write(self, writer: &mut TextBuf<'_>, suffix: &str) -> Result<(), std::fmt::Error> {
+        if let Some(prefix) = self.prefix {
+            writer.write_str(prefix.as_str())?;
+            writer.write_str("_")?;
+        }
+        writer.write_str(self.name)?;
+        if let Some(unit) = self.unit {
+            writer.write_str("_")?;
+            writer.write_str(unit.as_str())?;
+        }
+        match self.metric_type {
+            MetricType::Counter => writer.write_str("_total")?,
+            MetricType::Info => writer.write_str("_info")?,
+            MetricType::Gauge | MetricType::Histogram | MetricType::Unknown => {}
+        }
+        writer.write_str(suffix)
     }
 }
 
@@ -979,6 +1055,71 @@ mod tests {
             + "my_prefix_my_histogram_family_bucket{region=\"eu\",method=\"GET\",le=\"+Inf\"} 1\n"
             + "my_prefix_my_histogram_family_sum{region=\"eu\",method=\"GET\"} 0.5\n"
             + "my_prefix_my_histogram_family_count{region=\"eu\",method=\"GET\"} 1\n";
+        let encoded = encode_to_string(&registry);
+        assert_eq!(expected, encoded);
+        parse_with_python_client(Parser::PrometheusClientParser, &encoded);
+    }
+
+    #[test]
+    fn encode_histogram_with_const_and_escaped_family_labels() {
+        let mut registry = Registry::default();
+        let sub_registry =
+            registry.sub_registry_with_label((Cow::Borrowed("region"), Cow::Borrowed("eu")));
+        let histograms = Family::<Vec<(String, String)>, Histogram>::new_with_constructor(|| {
+            Histogram::new([1.0])
+        });
+        sub_registry.register("my_histogram", "My histogram", histograms.clone());
+        histograms
+            .get_or_create(&vec![("path".to_string(), "a\"b\\c\nd".to_string())])
+            .observe(2.0);
+
+        let labels = r#"region="eu",path="a\"b\\c\nd""#;
+        let expected = "# HELP my_histogram My histogram.\n".to_owned()
+            + "# TYPE my_histogram histogram\n"
+            + &format!("my_histogram_bucket{{{labels},le=\"1\"}} 0\n")
+            + &format!("my_histogram_bucket{{{labels},le=\"+Inf\"}} 1\n")
+            + &format!("my_histogram_sum{{{labels}}} 2.0\n")
+            + &format!("my_histogram_count{{{labels}}} 1\n");
+        let encoded = encode_to_string(&registry);
+        assert_eq!(expected, encoded);
+        parse_with_python_client(Parser::PrometheusClientParser, &encoded);
+    }
+
+    #[test]
+    fn encode_consecutive_histograms_with_different_labels() {
+        let mut registry = Registry::default();
+        let first = Histogram::new([1.0]);
+        registry
+            .sub_registry_with_label((Cow::Borrowed("a"), Cow::Borrowed("1")))
+            .register("first", "First", first.clone());
+        let second = Histogram::new([1.0]);
+        registry
+            .sub_registry_with_label((Cow::Borrowed("b"), Cow::Borrowed("2")))
+            .register("second", "Second", second.clone());
+        let third = Histogram::new([1.0]);
+        registry.register("third", "Third", third.clone());
+        first.observe(0.5);
+        second.observe(0.5);
+        third.observe(0.5);
+
+        let expected = "# HELP third Third.\n".to_owned()
+            + "# TYPE third histogram\n"
+            + "third_bucket{le=\"1\"} 1\n"
+            + "third_bucket{le=\"+Inf\"} 1\n"
+            + "third_sum 0.5\n"
+            + "third_count 1\n"
+            + "# HELP first First.\n"
+            + "# TYPE first histogram\n"
+            + "first_bucket{a=\"1\",le=\"1\"} 1\n"
+            + "first_bucket{a=\"1\",le=\"+Inf\"} 1\n"
+            + "first_sum{a=\"1\"} 0.5\n"
+            + "first_count{a=\"1\"} 1\n"
+            + "# HELP second Second.\n"
+            + "# TYPE second histogram\n"
+            + "second_bucket{b=\"2\",le=\"1\"} 1\n"
+            + "second_bucket{b=\"2\",le=\"+Inf\"} 1\n"
+            + "second_sum{b=\"2\"} 0.5\n"
+            + "second_count{b=\"2\"} 1\n";
         let encoded = encode_to_string(&registry);
         assert_eq!(expected, encoded);
         parse_with_python_client(Parser::PrometheusClientParser, &encoded);
