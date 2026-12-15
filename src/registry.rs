@@ -479,9 +479,7 @@ mod tests {
 
         assert!(encoded.contains("# HELP with_period This is my counter.\n"));
         assert!(encoded.contains("# HELP without_period This is my counter.\n"));
-        assert!(encoded.contains(
-            "# HELP with_period_and_trailing_space This is my counter.\n"
-        ));
+        assert!(encoded.contains("# HELP with_period_and_trailing_space This is my counter.\n"));
         assert!(!encoded.contains(".."));
     }
 
