@@ -462,9 +462,7 @@ impl MetricEncoder<'_> {
         // Not encoded: Prometheus stores it as a series unless created-timestamp-zero-ingestion is on.
         _created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
-        self.write_prefix_name_unit()?;
-
-        self.write_suffix("total")?;
+        self.name.write(&mut self.writer, "_total")?;
 
         self.encode_labels::<NoLabelSet>(None)?;
 
@@ -488,7 +486,7 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &GaugeValue,
     ) -> Result<(), std::fmt::Error> {
-        self.write_prefix_name_unit()?;
+        self.name.write(&mut self.writer, "")?;
 
         self.encode_labels::<NoLabelSet>(None)?;
 
@@ -505,9 +503,7 @@ impl MetricEncoder<'_> {
     }
 
     pub fn encode_info<S: EncodeLabelSet>(&mut self, label_set: &S) -> Result<(), std::fmt::Error> {
-        self.write_prefix_name_unit()?;
-
-        self.write_suffix("info")?;
+        self.name.write(&mut self.writer, "_info")?;
 
         self.encode_labels(Some(label_set))?;
 
@@ -662,16 +658,6 @@ impl MetricEncoder<'_> {
 
     fn newline(&mut self) -> Result<(), std::fmt::Error> {
         self.writer.write_str("\n")
-    }
-    fn write_prefix_name_unit(&mut self) -> Result<(), std::fmt::Error> {
-        self.name.write(&mut self.writer, "")
-    }
-
-    fn write_suffix(&mut self, suffix: &'static str) -> Result<(), std::fmt::Error> {
-        self.writer.write_str("_")?;
-        self.writer.write_str(suffix)?;
-
-        Ok(())
     }
 
     fn encode_labels<S: EncodeLabelSet>(
