@@ -42,6 +42,10 @@ use super::{
 
 /// Encode the metrics registered with the provided [`Registry`] into MetricSet
 /// using the OpenMetrics protobuf format.
+///
+/// Unknown metrics use a signed integer field. Encoding an unsigned counter
+/// declared as [`MetricType::Unknown`] returns an error above [`i64::MAX`]
+/// instead of rounding its value to a floating-point number.
 pub fn encode(registry: &Registry) -> Result<openmetrics_data_model::MetricSet, std::fmt::Error> {
     let mut metric_set = openmetrics_data_model::MetricSet::default();
     let mut descriptor_encoder = DescriptorEncoder::new(&mut metric_set.metric_families).into();
@@ -1133,15 +1137,15 @@ mod tests {
     }
 
     #[test]
-    fn encode_unknown_counter_u64_max_errors() {
+    fn encode_unknown_counter_signed_boundary() {
         use crate::collector::Collector;
         use crate::encoding::{DescriptorEncoder as GenericDescriptorEncoder, EncodeMetric};
         use crate::metrics::counter::ConstCounter;
 
         #[derive(Debug)]
-        struct MaxUnknownCollector;
+        struct UnknownCounter(u64);
 
-        impl Collector for MaxUnknownCollector {
+        impl Collector for UnknownCounter {
             fn encode(&self, mut encoder: GenericDescriptorEncoder) -> Result<(), std::fmt::Error> {
                 let metric_encoder = encoder.encode_descriptor(
                     "my_unknown",
@@ -1149,14 +1153,30 @@ mod tests {
                     None,
                     MetricType::Unknown,
                 )?;
-                ConstCounter::new(u64::MAX).encode(metric_encoder)
+                ConstCounter::new(self.0).encode(metric_encoder)
             }
         }
 
-        let mut registry = Registry::default();
-        registry.register_collector(Box::new(MaxUnknownCollector));
+        let encode_counter = |value| {
+            let mut registry = Registry::default();
+            registry.register_collector(Box::new(UnknownCounter(value)));
+            encode(&registry)
+        };
 
-        assert!(encode(&registry).is_err());
+        let max = i64::MAX as u64;
+        let set = encode_counter(max).unwrap();
+        assert_eq!(
+            extract_metric_point_value(&set),
+            openmetrics_data_model::metric_point::Value::UnknownValue(
+                openmetrics_data_model::UnknownValue {
+                    value: Some(openmetrics_data_model::unknown_value::Value::IntValue(
+                        i64::MAX
+                    )),
+                }
+            )
+        );
+        assert!(encode_counter(max + 1).is_err());
+        assert!(encode_counter(u64::MAX).is_err());
     }
 
     fn extract_metric_type(metric_set: &openmetrics_data_model::MetricSet) -> i32 {
