@@ -107,7 +107,7 @@ impl Registry {
     /// appended to the metric name manually by the user.
     ///
     /// Note: A full stop punctuation mark (`.`) is automatically added to the
-    /// passed help text.
+    /// passed help text unless it already ends with one.
     ///
     /// Note: Registering a name that is already registered in this
     /// [`Registry`] is an error and panics when debug assertions are enabled.
@@ -369,9 +369,14 @@ struct Descriptor {
 impl Descriptor {
     /// Create new [`Descriptor`].
     fn new<N: Into<String>, H: Into<String>>(name: N, help: H, unit: Option<Unit>) -> Self {
+        let mut help = help.into();
+        help = help.trim_end().to_owned();
+        if !help.ends_with('.') {
+            help.push('.');
+        }
         Self {
             name: name.into(),
-            help: help.into() + ".",
+            help,
             unit,
         }
     }
@@ -448,6 +453,34 @@ mod tests {
     fn register_gauge_with_total_suffix() {
         let gauge: Gauge = Gauge::default();
         Registry::default().register("my_gauge_total", "", gauge);
+    }
+
+    #[test]
+    fn help_text_already_ending_with_period_is_not_duplicated() {
+        let mut registry = Registry::default();
+        registry.register(
+            "with_period",
+            "This is my counter.",
+            Counter::<u64>::default(),
+        );
+        registry.register(
+            "without_period",
+            "This is my counter",
+            Counter::<u64>::default(),
+        );
+        registry.register(
+            "with_period_and_trailing_space",
+            "This is my counter. ",
+            Counter::<u64>::default(),
+        );
+
+        let mut encoded = String::new();
+        crate::encoding::text::encode(&mut encoded, &registry).unwrap();
+
+        assert!(encoded.contains("# HELP with_period This is my counter.\n"));
+        assert!(encoded.contains("# HELP without_period This is my counter.\n"));
+        assert!(encoded.contains("# HELP with_period_and_trailing_space This is my counter.\n"));
+        assert!(!encoded.contains(".."));
     }
 
     #[test]
