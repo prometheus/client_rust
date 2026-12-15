@@ -2245,51 +2245,8 @@ mod tests {
 
     #[test]
     fn encode_unknown_collector() {
-        use crate::collector::Collector;
-        use crate::encoding::{DescriptorEncoder as GenericDescriptorEncoder, EncodeMetric};
-        use crate::metrics::counter::ConstCounter;
-        use crate::metrics::gauge::ConstGauge;
-
-        #[derive(Debug)]
-        struct UnknownCollector;
-
-        impl Collector for UnknownCollector {
-            fn encode(&self, mut encoder: GenericDescriptorEncoder) -> Result<(), std::fmt::Error> {
-                let metric_encoder = encoder.encode_descriptor(
-                    "my_untyped_counter",
-                    "untyped help",
-                    None,
-                    MetricType::Unknown,
-                )?;
-                ConstCounter::new(3u64).encode(metric_encoder)?;
-
-                let metric_encoder = encoder.encode_descriptor(
-                    "my_untyped_gauge",
-                    "untyped gauge help",
-                    None,
-                    MetricType::Unknown,
-                )?;
-                ConstGauge::new(-5i64).encode(metric_encoder)?;
-
-                let mut metric_encoder = encoder.encode_descriptor(
-                    "my_untyped_family",
-                    "untyped family help",
-                    None,
-                    MetricType::Unknown,
-                )?;
-                let labels = vec![("env".to_string(), "prod".to_string())];
-                let family_encoder = metric_encoder.encode_family(&labels)?;
-                let counter_with_exemplar: CounterWithExemplar<Vec<(String, u64)>> =
-                    CounterWithExemplar::default();
-                counter_with_exemplar.inc_by(7, Some(vec![("trace_id".to_string(), 1)]), None);
-                counter_with_exemplar.encode(family_encoder)?;
-
-                Ok(())
-            }
-        }
-
         let mut registry = Registry::default();
-        registry.register_collector(Box::new(UnknownCollector));
+        registry.register_collector(Box::new(crate::encoding::UnknownCollector));
 
         let mut encoded = String::new();
         encode(&mut encoded, &registry).unwrap();
@@ -2303,6 +2260,8 @@ mod tests {
             + "# HELP my_untyped_family untyped family help\n"
             + "# TYPE my_untyped_family unknown\n"
             + "my_untyped_family{env=\"prod\"} 7\n"
+            + "# HELP my_double_counter double counter\n# TYPE my_double_counter unknown\nmy_double_counter 2.5\n"
+            + "# HELP my_double_gauge double gauge\n# TYPE my_double_gauge unknown\nmy_double_gauge 1.5\n"
             + "# EOF\n";
         assert_eq!(expected, encoded);
         parse_with_python_client(Parser::OpenMetricsParser, &encoded);

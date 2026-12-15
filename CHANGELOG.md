@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HELP text in the OpenMetrics text format is now escaped (`\`, `"` and newlines), as the exposition format requires. A newline in a help string no longer breaks the exposition. See [PR 389].
 - The OpenMetrics text encoder now adds the `le="+Inf"` bucket when a histogram's buckets lack one, as the Prometheus text encoder does. See [PR 394].
 - A help text passed to `Registry::register` or `Registry::register_with_unit` that already ends with a full stop (ignoring trailing whitespace) no longer gets a second one, so exposed `# HELP` lines do not contain `..`. See [Issue 52] and [PR 400].
+- Collectors declaring `MetricType::Unknown` now emit unknown or untyped values in protobuf and omit the `_total` suffix in OpenMetrics text. The text encoder also omits `_total` when a collector declares a gauge or histogram but encodes a counter. See [PR 402].
 
 [PR 369]: https://github.com/prometheus/client_rust/pull/369
 [PR 380]: https://github.com/prometheus/client_rust/pull/380
@@ -53,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [PR 394]: https://github.com/prometheus/client_rust/pull/394
 [PR 395]: https://github.com/prometheus/client_rust/pull/395
 [PR 400]: https://github.com/prometheus/client_rust/pull/400
+[PR 402]: https://github.com/prometheus/client_rust/pull/402
 [Issue 382]: https://github.com/prometheus/client_rust/issues/382
 [Issue 292]: https://github.com/prometheus/client_rust/issues/292
 [Issue 52]: https://github.com/prometheus/client_rust/issues/52
