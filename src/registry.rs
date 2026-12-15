@@ -370,6 +370,7 @@ impl Descriptor {
     /// Create new [`Descriptor`].
     fn new<N: Into<String>, H: Into<String>>(name: N, help: H, unit: Option<Unit>) -> Self {
         let mut help = help.into();
+        help = help.trim_end().to_owned();
         if !help.ends_with('.') {
             help.push('.');
         }
@@ -467,12 +468,20 @@ mod tests {
             "This is my counter",
             Counter::<u64>::default(),
         );
+        registry.register(
+            "with_period_and_trailing_space",
+            "This is my counter. ",
+            Counter::<u64>::default(),
+        );
 
         let mut encoded = String::new();
         crate::encoding::text::encode(&mut encoded, &registry).unwrap();
 
         assert!(encoded.contains("# HELP with_period This is my counter.\n"));
         assert!(encoded.contains("# HELP without_period This is my counter.\n"));
+        assert!(encoded.contains(
+            "# HELP with_period_and_trailing_space This is my counter.\n"
+        ));
         assert!(!encoded.contains(".."));
     }
 
