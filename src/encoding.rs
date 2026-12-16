@@ -36,6 +36,61 @@ pub mod text;
 pub use openmetrics_protobuf as protobuf;
 
 #[cfg(test)]
+#[derive(Debug)]
+pub(super) struct UnknownCollector;
+
+#[cfg(test)]
+impl crate::collector::Collector for UnknownCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        use crate::metrics::{
+            counter::ConstCounter, exemplar::CounterWithExemplar, gauge::ConstGauge, MetricType,
+        };
+        let metric_encoder = encoder.encode_descriptor(
+            "my_untyped_counter",
+            "untyped help",
+            None,
+            MetricType::Unknown,
+        )?;
+        ConstCounter::new(3u64).encode(metric_encoder)?;
+
+        let metric_encoder = encoder.encode_descriptor(
+            "my_untyped_gauge",
+            "untyped gauge help",
+            None,
+            MetricType::Unknown,
+        )?;
+        ConstGauge::new(-5i64).encode(metric_encoder)?;
+
+        let mut metric_encoder = encoder.encode_descriptor(
+            "my_untyped_family",
+            "untyped family help",
+            None,
+            MetricType::Unknown,
+        )?;
+        let labels = vec![("env".to_string(), "prod".to_string())];
+        let family_encoder = metric_encoder.encode_family(&labels)?;
+        let counter_with_exemplar: CounterWithExemplar<Vec<(String, u64)>> =
+            CounterWithExemplar::default();
+        counter_with_exemplar.inc_by(7, Some(vec![("trace_id".to_string(), 1)]), None);
+        counter_with_exemplar.encode(family_encoder)?;
+
+        ConstCounter::new(2.5f64).encode(encoder.encode_descriptor(
+            "my_double_counter",
+            "double counter",
+            None,
+            MetricType::Unknown,
+        )?)?;
+        ConstGauge::new(1.5f64).encode(encoder.encode_descriptor(
+            "my_double_gauge",
+            "double gauge",
+            None,
+            MetricType::Unknown,
+        )?)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod py_test_support {
     use std::sync::Once;
 

@@ -42,6 +42,10 @@ use super::{
 
 /// Encode the metrics registered with the provided [`Registry`] into MetricSet
 /// using the OpenMetrics protobuf format.
+///
+/// Unknown metrics use a signed integer field. Encoding an unsigned counter
+/// declared as [`MetricType::Unknown`] returns an error above [`i64::MAX`]
+/// instead of rounding its value to a floating-point number.
 pub fn encode(registry: &Registry) -> Result<openmetrics_data_model::MetricSet, std::fmt::Error> {
     let mut metric_set = openmetrics_data_model::MetricSet::default();
     let mut descriptor_encoder = DescriptorEncoder::new(&mut metric_set.metric_families).into();
@@ -154,6 +158,31 @@ pub(crate) struct MetricEncoder<'f> {
     labels: Vec<openmetrics_data_model::Label>,
 }
 
+impl TryFrom<openmetrics_data_model::counter_value::Total>
+    for openmetrics_data_model::unknown_value::Value
+{
+    type Error = std::fmt::Error;
+    fn try_from(value: openmetrics_data_model::counter_value::Total) -> Result<Self, Self::Error> {
+        Ok(match value {
+            openmetrics_data_model::counter_value::Total::IntValue(v) => {
+                Self::IntValue(i64::try_from(v).map_err(|_err| std::fmt::Error)?)
+            }
+            openmetrics_data_model::counter_value::Total::DoubleValue(v) => Self::DoubleValue(v),
+        })
+    }
+}
+
+impl From<openmetrics_data_model::gauge_value::Value>
+    for openmetrics_data_model::unknown_value::Value
+{
+    fn from(value: openmetrics_data_model::gauge_value::Value) -> Self {
+        match value {
+            openmetrics_data_model::gauge_value::Value::IntValue(v) => Self::IntValue(v),
+            openmetrics_data_model::gauge_value::Value::DoubleValue(v) => Self::DoubleValue(v),
+        }
+    }
+}
+
 impl MetricEncoder<'_> {
     pub fn encode_counter<
         S: EncodeLabelSet,
@@ -169,16 +198,25 @@ impl MetricEncoder<'_> {
         let mut e = CounterValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
 
+        let point_value = match self.metric_type {
+            MetricType::Unknown => openmetrics_data_model::metric_point::Value::UnknownValue(
+                openmetrics_data_model::UnknownValue {
+                    value: Some(value.try_into()?),
+                },
+            ),
+            _ => openmetrics_data_model::metric_point::Value::CounterValue(
+                openmetrics_data_model::CounterValue {
+                    total: Some(value),
+                    exemplar: exemplar.map(|e| e.try_into()).transpose()?,
+                    created: created.map(Into::into),
+                },
+            ),
+        };
+
         self.family.push(openmetrics_data_model::Metric {
             labels: self.labels.clone(),
             metric_points: vec![openmetrics_data_model::MetricPoint {
-                value: Some(openmetrics_data_model::metric_point::Value::CounterValue(
-                    openmetrics_data_model::CounterValue {
-                        total: Some(value),
-                        exemplar: exemplar.map(|e| e.try_into()).transpose()?,
-                        created: created.map(Into::into),
-                    },
-                )),
+                value: Some(point_value),
                 ..Default::default()
             }],
         });
@@ -194,12 +232,21 @@ impl MetricEncoder<'_> {
         let mut e = GaugeValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
 
+        let point_value = match self.metric_type {
+            MetricType::Unknown => openmetrics_data_model::metric_point::Value::UnknownValue(
+                openmetrics_data_model::UnknownValue {
+                    value: Some(value.into()),
+                },
+            ),
+            _ => openmetrics_data_model::metric_point::Value::GaugeValue(
+                openmetrics_data_model::GaugeValue { value: Some(value) },
+            ),
+        };
+
         self.family.push(openmetrics_data_model::Metric {
             labels: self.labels.clone(),
             metric_points: vec![openmetrics_data_model::MetricPoint {
-                value: Some(openmetrics_data_model::metric_point::Value::GaugeValue(
-                    openmetrics_data_model::GaugeValue { value: Some(value) },
-                )),
+                value: Some(point_value),
                 ..Default::default()
             }],
         });
@@ -1045,6 +1092,91 @@ mod tests {
             }
             _ => panic!("wrong value type"),
         }
+    }
+
+    #[test]
+    fn encode_unknown_collector() {
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(crate::encoding::UnknownCollector));
+
+        let metric_set = encode(&registry).unwrap();
+        assert_eq!(5, metric_set.metric_families.len());
+        use openmetrics_data_model::unknown_value::Value::{DoubleValue, IntValue};
+        let expected = [
+            ("my_untyped_counter", IntValue(3)),
+            ("my_untyped_gauge", IntValue(-5)),
+            ("my_untyped_family", IntValue(7)),
+            ("my_double_counter", DoubleValue(2.5)),
+            ("my_double_gauge", DoubleValue(1.5)),
+        ];
+
+        for (family, (expected_name, expected_value)) in
+            metric_set.metric_families.iter().zip(expected)
+        {
+            assert_eq!(expected_name, family.name);
+            assert_eq!(
+                openmetrics_data_model::MetricType::Unknown as i32,
+                family.r#type
+            );
+            let value = family.metrics[0].metric_points[0].value.as_ref().unwrap();
+            match value {
+                openmetrics_data_model::metric_point::Value::UnknownValue(v) => {
+                    assert_eq!(Some(expected_value), v.value);
+                }
+                other => panic!("expected UnknownValue for {expected_name}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            "env",
+            metric_set.metric_families[2].metrics[0].labels[0].name
+        );
+        assert_eq!(
+            "prod",
+            metric_set.metric_families[2].metrics[0].labels[0].value
+        );
+    }
+
+    #[test]
+    fn encode_unknown_counter_signed_boundary() {
+        use crate::collector::Collector;
+        use crate::encoding::{DescriptorEncoder as GenericDescriptorEncoder, EncodeMetric};
+        use crate::metrics::counter::ConstCounter;
+
+        #[derive(Debug)]
+        struct UnknownCounter(u64);
+
+        impl Collector for UnknownCounter {
+            fn encode(&self, mut encoder: GenericDescriptorEncoder) -> Result<(), std::fmt::Error> {
+                let metric_encoder = encoder.encode_descriptor(
+                    "my_unknown",
+                    "unknown max",
+                    None,
+                    MetricType::Unknown,
+                )?;
+                ConstCounter::new(self.0).encode(metric_encoder)
+            }
+        }
+
+        let encode_counter = |value| {
+            let mut registry = Registry::default();
+            registry.register_collector(Box::new(UnknownCounter(value)));
+            encode(&registry)
+        };
+
+        let max = i64::MAX as u64;
+        let set = encode_counter(max).unwrap();
+        assert_eq!(
+            extract_metric_point_value(&set),
+            openmetrics_data_model::metric_point::Value::UnknownValue(
+                openmetrics_data_model::UnknownValue {
+                    value: Some(openmetrics_data_model::unknown_value::Value::IntValue(
+                        i64::MAX
+                    )),
+                }
+            )
+        );
+        assert!(encode_counter(max + 1).is_err());
+        assert!(encode_counter(u64::MAX).is_err());
     }
 
     fn extract_metric_type(metric_set: &openmetrics_data_model::MetricSet) -> i32 {

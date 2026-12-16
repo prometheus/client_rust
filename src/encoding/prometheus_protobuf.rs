@@ -258,15 +258,21 @@ impl MetricEncoder<'_> {
         let mut e = CounterValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
 
-        self.family.push(prometheus_data_model::Metric {
+        let mut metric = prometheus_data_model::Metric {
             label: self.labels.clone(),
-            counter: Some(prometheus_data_model::Counter {
-                value,
-                exemplar: exemplar.map(TryInto::try_into).transpose()?,
-                start_timestamp: created.map(system_time_to_timestamp).transpose()?,
-            }),
             ..Default::default()
-        });
+        };
+        match self.metric_type {
+            MetricType::Unknown => metric.untyped = Some(prometheus_data_model::Untyped { value }),
+            _ => {
+                metric.counter = Some(prometheus_data_model::Counter {
+                    value,
+                    exemplar: exemplar.map(TryInto::try_into).transpose()?,
+                    start_timestamp: created.map(system_time_to_timestamp).transpose()?,
+                })
+            }
+        }
+        self.family.push(metric);
 
         Ok(())
     }
@@ -279,11 +285,15 @@ impl MetricEncoder<'_> {
         let mut e = GaugeValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
 
-        self.family.push(prometheus_data_model::Metric {
+        let mut metric = prometheus_data_model::Metric {
             label: self.labels.clone(),
-            gauge: Some(prometheus_data_model::Gauge { value }),
             ..Default::default()
-        });
+        };
+        match self.metric_type {
+            MetricType::Unknown => metric.untyped = Some(prometheus_data_model::Untyped { value }),
+            _ => metric.gauge = Some(prometheus_data_model::Gauge { value }),
+        }
+        self.family.push(metric);
 
         Ok(())
     }
@@ -1069,5 +1079,58 @@ mod tests {
 
         assert_eq!("my_counter_total", family.name);
         assert_eq!(1.0, family.metric[0].counter.as_ref().unwrap().value);
+    }
+
+    #[test]
+    fn encode_unknown_collector() {
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(crate::encoding::UnknownCollector));
+
+        let metric_families = encode(&registry).unwrap();
+        assert_eq!(5, metric_families.len());
+
+        let from_counter = &metric_families[0];
+        assert_eq!("my_untyped_counter", from_counter.name);
+        assert_eq!(
+            prometheus_data_model::MetricType::Untyped as i32,
+            from_counter.r#type
+        );
+        let metric = &from_counter.metric[0];
+        assert_eq!(3.0, metric.untyped.as_ref().unwrap().value);
+        assert!(metric.counter.is_none());
+        assert!(metric.gauge.is_none());
+
+        let from_gauge = &metric_families[1];
+        assert_eq!("my_untyped_gauge", from_gauge.name);
+        assert_eq!(
+            prometheus_data_model::MetricType::Untyped as i32,
+            from_gauge.r#type
+        );
+        let metric = &from_gauge.metric[0];
+        assert_eq!(-5.0, metric.untyped.as_ref().unwrap().value);
+        assert!(metric.counter.is_none());
+        assert!(metric.gauge.is_none());
+
+        let from_family = &metric_families[2];
+        assert_eq!("my_untyped_family", from_family.name);
+        assert_eq!(
+            prometheus_data_model::MetricType::Untyped as i32,
+            from_family.r#type
+        );
+        let metric = &from_family.metric[0];
+        assert_eq!(7.0, metric.untyped.as_ref().unwrap().value);
+        assert!(metric.counter.is_none());
+        assert!(metric.gauge.is_none());
+        assert_eq!(1, metric.label.len());
+        assert_eq!("env", metric.label[0].name);
+        assert_eq!("prod", metric.label[0].value);
+        assert_eq!(
+            2.5,
+            metric_families[3].metric[0].untyped.as_ref().unwrap().value
+        );
+        assert_eq!(
+            1.5,
+            metric_families[4].metric[0].untyped.as_ref().unwrap().value
+        );
     }
 }
