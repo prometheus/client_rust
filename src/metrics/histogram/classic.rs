@@ -1,18 +1,16 @@
 //! Classic buckets have immutable bounds and never reset. Each observation
 //! contributes to exactly one bucket, so snapshots can derive the total count.
 
-mod lock;
-
 use super::HistogramSnapshot;
 use crate::metrics::counter::Atomic;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::SystemTime;
 
 #[derive(Debug)]
 #[repr(C, align(16))]
 pub(super) struct Classic {
-    lock: lock::Lock,
+    lock: RwLock<()>,
     sum: AtomicU64,
     buckets: Vec<(f64, AtomicU64)>,
     pub(super) created: Mutex<Option<SystemTime>>,
@@ -21,7 +19,7 @@ pub(super) struct Classic {
 impl Classic {
     pub(super) fn new(bounds: impl Iterator<Item = f64>) -> Self {
         Self {
-            lock: lock::Lock::default(),
+            lock: RwLock::new(()),
             sum: AtomicU64::new(0),
             buckets: bounds.map(|bound| (bound, AtomicU64::new(0))).collect(),
             created: Mutex::new(None),
@@ -37,11 +35,11 @@ impl Classic {
             .position(|(bound, _)| value <= *bound)
             .unwrap_or(self.buckets.len() - 1);
         let count = &self.buckets[index].1;
-        let guard = self.lock.observe();
-        if guard.exclusive() {
+        if let Some(_guard) = self.lock.try_write() {
             count.store(count.load(Relaxed).wrapping_add(1), Relaxed);
             self.sum.store((self.sum() + value).to_bits(), Relaxed);
         } else {
+            let _guard = self.lock.read();
             count.fetch_add(1, Relaxed);
             self.sum.inc_by(value);
         }
@@ -54,7 +52,7 @@ impl Classic {
 
     #[cfg(any(test, feature = "test-util"))]
     pub(super) fn count(&self) -> u64 {
-        let _guard = self.lock.sample();
+        let _guard = self.lock.write();
         self.buckets
             .iter()
             .fold(0u64, |count, (_, n)| count.wrapping_add(n.load(Relaxed)))
@@ -62,7 +60,7 @@ impl Classic {
 
     pub(super) fn snapshot(&self) -> HistogramSnapshot {
         let mut buckets = Vec::with_capacity(self.buckets.len());
-        let _guard = self.lock.sample();
+        let _guard = self.lock.write();
         let mut count = 0u64;
         for (bound, bucket) in &self.buckets {
             let n = bucket.load(Relaxed);
