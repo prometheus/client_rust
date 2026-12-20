@@ -10,18 +10,28 @@ use std::time::SystemTime;
 #[derive(Debug)]
 #[repr(C, align(16))]
 pub(super) struct Classic {
-    lock: RwLock<()>,
-    sum: AtomicU64,
-    buckets: Vec<(f64, AtomicU64)>,
+    state: RwLock<State>,
+    bounds: Box<[f64]>,
     pub(super) created: Mutex<Option<SystemTime>>,
+}
+
+#[derive(Debug)]
+#[repr(C)]
+struct State {
+    sum: AtomicU64,
+    counts: Box<[AtomicU64]>,
 }
 
 impl Classic {
     pub(super) fn new(bounds: impl Iterator<Item = f64>) -> Self {
+        let bounds: Box<[_]> = bounds.collect();
+        let counts = (0..bounds.len()).map(|_| AtomicU64::new(0)).collect();
         Self {
-            lock: RwLock::new(()),
-            sum: AtomicU64::new(0),
-            buckets: bounds.map(|bound| (bound, AtomicU64::new(0))).collect(),
+            state: RwLock::new(State {
+                sum: AtomicU64::new(0),
+                counts,
+            }),
+            bounds,
             created: Mutex::new(None),
         }
     }
@@ -30,45 +40,48 @@ impl Classic {
         // Preserve the first matching bound, including for unsorted input.
         // NaN and +Inf both belong to the implicit final bucket.
         let index = self
-            .buckets
+            .bounds
             .iter()
-            .position(|(bound, _)| value <= *bound)
-            .unwrap_or(self.buckets.len() - 1);
-        let count = &self.buckets[index].1;
-        if let Some(_guard) = self.lock.try_write() {
-            count.store(count.load(Relaxed).wrapping_add(1), Relaxed);
-            self.sum.store((self.sum() + value).to_bits(), Relaxed);
+            .position(|bound| value <= *bound)
+            .unwrap_or(self.bounds.len() - 1);
+        if let Some(mut state) = self.state.try_write() {
+            let count = state.counts[index].get_mut();
+            *count = count.wrapping_add(1);
+            let sum = state.sum.get_mut();
+            *sum = (f64::from_bits(*sum) + value).to_bits();
         } else {
-            let _guard = self.lock.read();
-            count.fetch_add(1, Relaxed);
-            self.sum.inc_by(value);
+            let state = self.state.read();
+            state.counts[index].fetch_add(1, Relaxed);
+            state.sum.inc_by(value);
         }
         index
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     pub(super) fn sum(&self) -> f64 {
-        f64::from_bits(self.sum.load(Relaxed))
+        f64::from_bits(self.state.read().sum.load(Relaxed))
     }
 
     #[cfg(any(test, feature = "test-util"))]
     pub(super) fn count(&self) -> u64 {
-        let _guard = self.lock.write();
-        self.buckets
-            .iter()
-            .fold(0u64, |count, (_, n)| count.wrapping_add(n.load(Relaxed)))
+        self.state
+            .write()
+            .counts
+            .iter_mut()
+            .fold(0u64, |count, n| count.wrapping_add(*n.get_mut()))
     }
 
     pub(super) fn snapshot(&self) -> HistogramSnapshot {
-        let mut buckets = Vec::with_capacity(self.buckets.len());
-        let _guard = self.lock.write();
+        let mut buckets = Vec::with_capacity(self.bounds.len());
+        let mut state = self.state.write();
         let mut count = 0u64;
-        for (bound, bucket) in &self.buckets {
-            let n = bucket.load(Relaxed);
+        for (&bound, bucket) in self.bounds.iter().zip(state.counts.iter_mut()) {
+            let n = *bucket.get_mut();
             count = count.wrapping_add(n);
-            buckets.push((*bound, n));
+            buckets.push((bound, n));
         }
         HistogramSnapshot {
-            sum: self.sum(),
+            sum: f64::from_bits(*state.sum.get_mut()),
             count,
             buckets,
             native: None,
