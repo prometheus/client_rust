@@ -3,7 +3,7 @@
 
 use super::HistogramSnapshot;
 use crate::metrics::counter::Atomic;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::SystemTime;
 
@@ -12,14 +12,13 @@ use std::time::SystemTime;
 pub(super) struct Classic {
     state: RwLock<State>,
     bounds: Box<[f64]>,
-    pub(super) created: Mutex<Option<SystemTime>>,
 }
 
 #[derive(Debug)]
-#[repr(C)]
 struct State {
     sum: AtomicU64,
     counts: Box<[AtomicU64]>,
+    created: Option<SystemTime>,
 }
 
 impl Classic {
@@ -30,10 +29,14 @@ impl Classic {
             state: RwLock::new(State {
                 sum: AtomicU64::new(0),
                 counts,
+                created: None,
             }),
             bounds,
-            created: Mutex::new(None),
         }
+    }
+
+    pub(super) fn set_created(&self, created: SystemTime) {
+        self.state.write().created = Some(created);
     }
 
     pub(super) fn observe(&self, value: f64) -> usize {
@@ -72,20 +75,23 @@ impl Classic {
     }
 
     pub(super) fn snapshot(&self) -> HistogramSnapshot {
-        let mut buckets = Vec::with_capacity(self.bounds.len());
-        let mut state = self.state.write();
-        let mut count = 0u64;
-        for (&bound, bucket) in self.bounds.iter().zip(state.counts.iter_mut()) {
-            let n = *bucket.get_mut();
-            count = count.wrapping_add(n);
-            buckets.push((bound, n));
-        }
+        let mut buckets: Vec<_> = self.bounds.iter().map(|&bound| (bound, 0)).collect();
+        let (sum, created) = {
+            let mut state = self.state.write();
+            for ((_, count), bucket) in buckets.iter_mut().zip(state.counts.iter_mut()) {
+                *count = *bucket.get_mut();
+            }
+            (f64::from_bits(*state.sum.get_mut()), state.created)
+        };
+        let count = buckets
+            .iter()
+            .fold(0u64, |total, (_, n)| total.wrapping_add(*n));
         HistogramSnapshot {
-            sum: f64::from_bits(*state.sum.get_mut()),
+            sum,
             count,
             buckets,
             native: None,
-            created: *self.created.lock(),
+            created,
         }
     }
 }

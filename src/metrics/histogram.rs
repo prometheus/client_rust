@@ -406,7 +406,7 @@ impl Histogram {
     pub fn with_created(self, created: SystemTime) -> Self {
         match self.inner.as_ref() {
             #[cfg(target_has_atomic = "64")]
-            Storage::Classic(h) => *h.created.lock() = Some(created),
+            Storage::Classic(h) => h.set_created(created),
             Storage::Locked(h) => h.lock().created = Some(created),
         }
         self
