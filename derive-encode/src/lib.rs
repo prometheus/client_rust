@@ -17,7 +17,59 @@ fn error_spanned<T: quote::ToTokens>(tokens: &T, msg: &str) -> TokenStream {
         .into()
 }
 
+/// Field attribute accepted inside `#[prometheus(...)]` by `EncodeLabelSet`.
+enum FieldAttr {
+    None,
+    Flatten,
+    EncodeWith(syn::Path),
+}
+
+impl FieldAttr {
+    fn parse(attrs: &[syn::Attribute]) -> syn::Result<Self> {
+        let mut result = FieldAttr::None;
+        for attr in attrs.iter().filter(|a| a.path().is_ident("prometheus")) {
+            attr.parse_nested_meta(|meta| {
+                let parsed = if meta.path.is_ident("flatten") {
+                    FieldAttr::Flatten
+                } else if meta.path.is_ident("encode_with") {
+                    FieldAttr::EncodeWith(meta.value()?.parse()?)
+                } else {
+                    return Err(meta
+                        .error("unknown attribute, expected 'flatten' or 'encode_with = <path>'"));
+                };
+                match (&result, &parsed) {
+                    (FieldAttr::None, _) => {}
+                    (FieldAttr::Flatten, FieldAttr::Flatten)
+                    | (FieldAttr::EncodeWith(_), FieldAttr::EncodeWith(_)) => {
+                        return Err(meta.error("duplicate attribute"));
+                    }
+                    _ => {
+                        return Err(meta.error(
+                            "'flatten' and 'encode_with' can not be combined on the same field",
+                        ));
+                    }
+                }
+                result = parsed;
+                Ok(())
+            })?;
+        }
+        Ok(result)
+    }
+}
+
 /// Derive `prometheus_client::encoding::EncodeLabelSet`.
+///
+/// Fields are encoded as labels, using the field name as the label name. A
+/// field can be customized with the `#[prometheus(...)]` attribute:
+///
+/// - `#[prometheus(flatten)]` encodes the labels of a nested `EncodeLabelSet`
+///   in place of a single label.
+/// - `#[prometheus(encode_with = path::to::function)]` calls the function with
+///   a reference to the field and encodes the returned value as the label
+///   value. The function takes `&FieldType` and returns any type implementing
+///   `EncodeLabelValue`, which allows labelling with types the crate can not
+///   implement the trait for, e.g. `encode_with = reqwest::Method::as_str`.
+///   It can not be combined with `flatten`.
 #[proc_macro_derive(EncodeLabelSet, attributes(prometheus))]
 pub fn derive_encode_label_set(input: TokenStream) -> TokenStream {
     let ast: DeriveInput = syn::parse(input).unwrap();
@@ -30,36 +82,21 @@ pub fn derive_encode_label_set(input: TokenStream) -> TokenStream {
                     .into_iter()
                     .map(|f| {
                         let ident = f.ident.unwrap();
-                        let flatten = match f
-                            .attrs
-                            .iter()
-                            .find(|a| a.path().is_ident("prometheus"))
-                        {
-                            None => false,
-                            Some(a) => match a.parse_args::<syn::Ident>() {
-                                Ok(ident) if ident == "flatten" => true,
-                                Ok(other) => {
-                                    return Err(error_spanned(
-                                        &other,
-                                        &format!(
-                                            "Provided attribute '{other}', but only 'flatten' is supported"
-                                        ),
-                                    ));
-                                }
-                                Err(_) => {
-                                    return Err(error_spanned(
-                                        a,
-                                        "Attribute on `#[prometheus(...)]` must be an identifier, e.g. `#[prometheus(flatten)]`",
-                                    ));
-                                }
-                            },
+                        let attr = match FieldAttr::parse(&f.attrs) {
+                            Ok(attr) => attr,
+                            Err(err) => return Err(err.to_compile_error().into()),
                         };
 
-                        if flatten {
+                        if matches!(attr, FieldAttr::Flatten) {
                             Ok(quote! {
                                  EncodeLabelSet::encode(&self.#ident, encoder)?;
                             })
                         } else {
+                            let value = match &attr {
+                                FieldAttr::EncodeWith(path) => quote! { #path(&self.#ident) },
+                                _ => quote! { self.#ident },
+                            };
+
                             let ident_string = KEYWORD_IDENTIFIERS
                                 .iter()
                                 .find(|pair| ident == pair.1)
@@ -72,7 +109,7 @@ pub fn derive_encode_label_set(input: TokenStream) -> TokenStream {
                                 EncodeLabelKey::encode(&#ident_string, &mut label_key_encoder)?;
 
                                 let mut label_value_encoder = label_key_encoder.encode_label_value()?;
-                                EncodeLabelValue::encode(&self.#ident, &mut label_value_encoder)?;
+                                EncodeLabelValue::encode(&#value, &mut label_value_encoder)?;
 
                                 label_value_encoder.finish()?;
                             })
