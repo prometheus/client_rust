@@ -19,23 +19,41 @@ error: Can not derive Encode for enum.
 17 | | }
    | |_^
 
-error: Provided attribute 'unknown', but only 'flatten' is supported
+error: unknown attribute, expected 'flatten' or 'encode_with = <path>'
   --> tests/build/friendly-compilation-error-msg.rs:22:18
    |
 22 |     #[prometheus(unknown)]
    |                  ^^^^^^^
 
-error: Can not derive EncodeLabel for struct.
-  --> tests/build/friendly-compilation-error-msg.rs:28:1
+error: 'flatten' and 'encode_with' can not be combined on the same field
+  --> tests/build/friendly-compilation-error-msg.rs:29:27
    |
-28 | struct StructForValue;
+29 |     #[prometheus(flatten, encode_with = std::string::ToString::to_string)]
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: duplicate attribute
+  --> tests/build/friendly-compilation-error-msg.rs:36:48
+   |
+36 |     #[prometheus(encode_with = u64::to_string, encode_with = u64::to_string)]
+   |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: expected `=`
+  --> tests/build/friendly-compilation-error-msg.rs:43:29
+   |
+43 |     #[prometheus(encode_with)]
+   |                             ^
+
+error: Can not derive EncodeLabel for struct.
+  --> tests/build/friendly-compilation-error-msg.rs:49:1
+   |
+49 | struct StructForValue;
    | ^^^^^^^^^^^^^^^^^^^^^^
 
 error: Can not derive Encode for union.
-  --> tests/build/friendly-compilation-error-msg.rs:32:1
+  --> tests/build/friendly-compilation-error-msg.rs:53:1
    |
-32 | / union UnionSet {
-33 | |     a: u32,
-34 | |     b: f32,
-35 | | }
+53 | / union UnionSet {
+54 | |     a: u32,
+55 | |     b: f32,
+56 | | }
    | |_^

@@ -16,10 +16,31 @@ enum NotAllowedSet {
     B,
 }
 
-// Unknown attribute: only `#[prometheus(flatten)]` is accepted.
+// Unknown attribute: only `flatten` and `encode_with` are accepted.
 #[derive(EncodeLabelSet)]
 struct BadAttr {
     #[prometheus(unknown)]
+    a: u64,
+}
+
+// `flatten` and `encode_with` exclude each other.
+#[derive(EncodeLabelSet)]
+struct FlattenAndEncodeWith {
+    #[prometheus(flatten, encode_with = std::string::ToString::to_string)]
+    a: u64,
+}
+
+// The same attribute twice.
+#[derive(EncodeLabelSet)]
+struct Duplicate {
+    #[prometheus(encode_with = u64::to_string, encode_with = u64::to_string)]
+    a: u64,
+}
+
+// `encode_with` needs a function path.
+#[derive(EncodeLabelSet)]
+struct MissingPath {
+    #[prometheus(encode_with)]
     a: u64,
 }
 

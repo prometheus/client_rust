@@ -202,6 +202,103 @@ fn flatten() {
     assert_eq!(expected, buffer);
 }
 
+mod encode_with {
+    use super::*;
+
+    #[derive(Clone, Hash, PartialEq, Eq, Debug)]
+    struct Verb(String);
+    #[derive(Clone, Hash, PartialEq, Eq, Debug)]
+    struct Code(u16);
+
+    impl Verb {
+        fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
+
+    fn code_as_u16(code: &Code) -> u16 {
+        code.0
+    }
+
+    fn is_error(code: &Code) -> bool {
+        code.0 >= 500
+    }
+
+    #[derive(EncodeLabelSet, Hash, Clone, Eq, PartialEq, Debug)]
+    struct CommonLabels {
+        a: u64,
+    }
+
+    #[derive(EncodeLabelSet, Hash, Clone, Eq, PartialEq, Debug)]
+    struct Labels {
+        #[prometheus(encode_with = Verb::as_str)]
+        method: Verb,
+        #[prometheus(encode_with = code_as_u16)]
+        status: Code,
+        #[prometheus(encode_with = self::is_error)]
+        error: Code,
+        #[prometheus(flatten)]
+        common: CommonLabels,
+        plain: u64,
+    }
+
+    fn labels() -> Labels {
+        Labels {
+            method: Verb("GET".to_string()),
+            status: Code(503),
+            error: Code(503),
+            common: CommonLabels { a: 1 },
+            plain: 2,
+        }
+    }
+
+    #[test]
+    fn text() {
+        let mut registry = Registry::default();
+        let family = Family::<Labels, Counter>::default();
+        registry.register("my_counter", "This is my counter", family.clone());
+        family.get_or_create(&labels()).inc();
+
+        let mut buffer = String::new();
+        encode(&mut buffer, &registry).unwrap();
+
+        let expected = "# HELP my_counter This is my counter.\n".to_owned()
+            + "# TYPE my_counter counter\n"
+            + "my_counter_total{method=\"GET\",status=\"503\",error=\"true\",a=\"1\",plain=\"2\"} 1\n"
+            + "# EOF\n";
+        assert_eq!(expected, buffer);
+    }
+
+    #[test]
+    fn protobuf() {
+        use prometheus_client::encoding::prometheus_protobuf::encode;
+
+        let mut registry = Registry::default();
+        let family = Family::<Labels, Counter>::default();
+        registry.register("my_counter", "This is my counter", family.clone());
+        family.get_or_create(&labels()).inc();
+
+        let mut metric_families = encode(&registry).unwrap();
+        let metric = metric_families.pop().unwrap().metric.pop().unwrap();
+
+        let pairs: Vec<(&str, &str)> = metric
+            .label
+            .iter()
+            .map(|l| (l.name.as_str(), l.value.as_str()))
+            .collect();
+        assert_eq!(
+            vec![
+                ("method", "GET"),
+                ("status", "503"),
+                ("error", "true"),
+                ("a", "1"),
+                ("plain", "2"),
+            ],
+            pairs
+        );
+    }
+}
+
 #[test]
 fn build() {
     let t = trybuild::TestCases::new();

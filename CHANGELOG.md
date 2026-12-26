@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `encoding::negotiate::MediaType::encode` to encode a `Registry` into an `io::Write` in the negotiated format. See [PR 384].
 - Added `http::ScrapeHandler` to answer scrapes over HTTP: it negotiates the format from the `Accept` header, encodes a `Registry` and returns the status, headers and body to copy into the response of any HTTP framework. See [PR 387].
 - Added `Counter::with_created`, `ConstCounter::with_created` and `Histogram::with_created` to expose the OpenMetrics Created timestamp in the protobuf formats, so ingestors can count the first increments of a new series. Native histograms now also send `created` (their last reset) in OpenMetrics protobuf; other metrics without it encode as before. See [PR 395].
+- Added the `#[prometheus(encode_with = path)]` field attribute to `#[derive(EncodeLabelSet)]`. The function at `path` takes a reference to the field and returns any `EncodeLabelValue`, so types from other crates can be used as labels without a wrapper, e.g. `encode_with = reqwest::Method::as_str`. See [Issue 396].
 
 ### Changed
 
@@ -57,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [PR 402]: https://github.com/prometheus/client_rust/pull/402
 [Issue 382]: https://github.com/prometheus/client_rust/issues/382
 [Issue 292]: https://github.com/prometheus/client_rust/issues/292
+[Issue 396]: https://github.com/prometheus/client_rust/issues/396
 [Issue 52]: https://github.com/prometheus/client_rust/issues/52
 [zmij]: https://github.com/vitaut/zmij
 [dtoa]: https://github.com/dtolnay/dtoa
