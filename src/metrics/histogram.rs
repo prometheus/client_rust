@@ -9,9 +9,14 @@ use crate::encoding::{
 use crate::metrics::exemplar::Exemplar;
 
 use super::{MetricType, TypedMetric};
-use parking_lot::Mutex;
+#[cfg(target_has_atomic = "64")]
+use crate::metrics::counter::Atomic;
+use crossbeam_utils::CachePadded;
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::iter::{self, once};
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::{AtomicU64 as Value, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -51,30 +56,40 @@ const SCHEMA_MAX: i8 = 8;
 /// ```
 #[derive(Clone, Debug)]
 pub struct Histogram {
-    inner: Arc<Storage>,
-}
-
-#[cfg(target_has_atomic = "64")]
-mod classic;
-
-#[derive(Debug)]
-enum Storage {
-    #[cfg(target_has_atomic = "64")]
-    Classic(classic::Classic),
-    // Native resets update every representation together. Also used on
-    // platforms without 64-bit atomics.
-    Locked(Mutex<Inner>),
+    inner: Arc<Inner>,
 }
 
 #[derive(Debug)]
-pub(crate) struct Inner {
-    // TODO: Consider allowing integer observe values.
-    sum: f64,
-    count: u64,
-    // TODO: Consider being generic over the bucket length.
-    buckets: Vec<(f64, u64)>,
-    native: Option<NativeHistogramState>,
+struct Inner {
+    // Observers read the bounds before locking. Keep the slice metadata
+    // off the cache lines modified by concurrent observations.
+    state: CachePadded<RwLock<State>>,
+    bounds: Box<[f64]>,
+}
+
+#[derive(Debug)]
+struct State {
+    sum: Value,
+    counts: Box<[Value]>,
+    // Histograms with classic buckets derive the total from those buckets.
+    native_only_count: u64,
+    native: Option<Box<NativeHistogramState>>,
     created: Option<SystemTime>,
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+type Value = u64;
+
+// Targets without 64-bit atomics are already protected by the exclusive lock.
+fn value_mut(value: &mut Value) -> &mut u64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        value.get_mut()
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        value
+    }
 }
 
 /// Configuration for native histogram buckets.
@@ -320,25 +335,30 @@ fn classic_bounds(buckets: impl IntoIterator<Item = f64>) -> impl Iterator<Item 
         .chain(once(f64::INFINITY))
 }
 
-impl Storage {
-    fn locked(bounds: impl Iterator<Item = f64>, native: Option<NativeHistogramConfig>) -> Self {
-        Self::Locked(Mutex::new(Inner {
-            sum: 0.0,
-            count: 0,
-            buckets: bounds.map(|bound| (bound, 0)).collect(),
-            native: native.map(NativeHistogramState::new),
-            created: None,
-        }))
-    }
-}
-
 impl Histogram {
     #[cfg(test)]
-    fn native_inner(&self) -> parking_lot::MutexGuard<'_, Inner> {
-        match self.inner.as_ref() {
-            Storage::Locked(h) => h.lock(),
-            #[cfg(target_has_atomic = "64")]
-            Storage::Classic(_) => panic!("expected a native histogram"),
+    fn native_inner(&self) -> parking_lot::RwLockWriteGuard<'_, State> {
+        self.inner.state.write()
+    }
+
+    fn from_bounds(
+        bounds: impl Iterator<Item = f64>,
+        native: Option<NativeHistogramConfig>,
+    ) -> Self {
+        let bounds: Box<[_]> = bounds.collect();
+        let counts = (0..bounds.len()).map(|_| Value::default()).collect();
+        let state = State {
+            sum: Value::default(),
+            counts,
+            native_only_count: 0,
+            native: native.map(NativeHistogramState::new).map(Box::new),
+            created: None,
+        };
+        Self {
+            inner: Arc::new(Inner {
+                state: CachePadded::new(RwLock::new(state)),
+                bounds,
+            }),
         }
     }
 
@@ -354,14 +374,7 @@ impl Histogram {
     /// for the same metric. `client_golang` strips an explicitly-configured `+Inf` bound for the
     /// same reason. A `NaN` bound is dropped too, since no observation can ever match it.
     pub fn new(buckets: impl IntoIterator<Item = f64>) -> Self {
-        let bounds = classic_bounds(buckets);
-        #[cfg(target_has_atomic = "64")]
-        let inner = Storage::Classic(classic::Classic::new(bounds));
-        #[cfg(not(target_has_atomic = "64"))]
-        let inner = Storage::locked(bounds, None);
-        Self {
-            inner: Arc::new(inner),
-        }
+        Self::from_bounds(classic_bounds(buckets), None)
     }
 
     /// Create a new native [`Histogram`] without classic buckets.
@@ -370,9 +383,7 @@ impl Histogram {
     /// encoder. Text and OpenMetrics protobuf encoders do not have native
     /// histogram fields and reject native-only histograms.
     pub fn new_native(native: NativeHistogramConfig) -> Self {
-        Self {
-            inner: Arc::new(Storage::locked(iter::empty(), Some(native))),
-        }
+        Self::from_bounds(iter::empty(), Some(native))
     }
 
     /// Create a new [`Histogram`] with both classic and native buckets.
@@ -384,9 +395,7 @@ impl Histogram {
         buckets: impl IntoIterator<Item = f64>,
         native: NativeHistogramConfig,
     ) -> Self {
-        Self {
-            inner: Arc::new(Storage::locked(classic_bounds(buckets), Some(native))),
-        }
+        Self::from_bounds(classic_bounds(buckets), Some(native))
     }
 
     /// Expose `created` as the time this [`Histogram`] started observing.
@@ -404,11 +413,7 @@ impl Histogram {
     /// histogram.observe(4.2);
     /// ```
     pub fn with_created(self, created: SystemTime) -> Self {
-        match self.inner.as_ref() {
-            #[cfg(target_has_atomic = "64")]
-            Storage::Classic(h) => h.set_created(created),
-            Storage::Locked(h) => h.lock().created = Some(created),
-        }
+        self.inner.state.write().created = Some(created);
         self
     }
 
@@ -420,21 +425,18 @@ impl Histogram {
     /// Returns the current sum of all observations.
     #[cfg(any(test, feature = "test-util"))]
     pub fn sum(&self) -> f64 {
-        match self.inner.as_ref() {
-            #[cfg(target_has_atomic = "64")]
-            Storage::Classic(h) => h.sum(),
-            Storage::Locked(h) => h.lock().sum,
-        }
+        f64::from_bits(*value_mut(&mut self.inner.state.write().sum))
     }
 
     /// Returns the current number of observations.
     #[cfg(any(test, feature = "test-util"))]
     pub fn count(&self) -> u64 {
-        match self.inner.as_ref() {
-            #[cfg(target_has_atomic = "64")]
-            Storage::Classic(h) => h.count(),
-            Storage::Locked(h) => h.lock().count,
-        }
+        let mut state = self.inner.state.write();
+        let count = state.native_only_count;
+        state
+            .counts
+            .iter_mut()
+            .fold(count, |total, n| total.wrapping_add(*value_mut(n)))
     }
 
     /// Observes the given value, returning the index of the first bucket the
@@ -443,53 +445,56 @@ impl Histogram {
     /// Needed in
     /// [`HistogramWithExemplars`](crate::metrics::exemplar::HistogramWithExemplars).
     pub(crate) fn observe_and_bucket(&self, v: f64) -> Option<usize> {
-        let mut inner = match self.inner.as_ref() {
-            #[cfg(target_has_atomic = "64")]
-            Storage::Classic(h) => return Some(h.observe(v)),
-            Storage::Locked(h) => h.lock(),
-        };
-        reset_if_scheduled(&mut inner);
-        let mut bucket = observe_classic(&mut inner, v);
-
-        let reset = if let Some(native) = &mut inner.native {
-            !v.is_nan() && native.observe(v)
-        } else {
-            false
-        };
-
-        if reset {
-            let created = SystemTime::now();
-            reset_observations(&mut inner, created);
-            bucket = observe_classic(&mut inner, v);
-            if let Some(native) = &mut inner.native {
-                if !v.is_nan() {
-                    native.observe(v);
-                }
+        // NaN belongs to the implicit overflow bucket. Native-only histograms
+        // have no bounds and return None.
+        let bounds = &self.inner.bounds;
+        let index = bounds
+            .iter()
+            .position(|bound| v <= *bound)
+            .or_else(|| bounds.len().checked_sub(1));
+        #[cfg(target_has_atomic = "64")]
+        if let Some(i) = index {
+            if let Some(mut state) = self.inner.state.try_write() {
+                state.observe(index, v);
+                return index;
+            }
+            // Native resets must update both representations together.
+            let state = self.inner.state.read();
+            if state.native.is_none() {
+                state.counts[i].fetch_add(1, Relaxed);
+                state.sum.inc_by(v);
+                return index;
             }
         }
-
-        bucket
+        self.inner.state.write().observe(index, v);
+        index
     }
 
     fn snapshot(&self) -> Result<HistogramSnapshot, std::fmt::Error> {
-        let mut inner = match self.inner.as_ref() {
-            #[cfg(target_has_atomic = "64")]
-            Storage::Classic(h) => return Ok(h.snapshot()),
-            Storage::Locked(h) => h.lock(),
-        };
-        reset_if_scheduled(&mut inner);
-        let native = inner
+        let mut buckets: Vec<_> = self.inner.bounds.iter().map(|&bound| (bound, 0)).collect();
+        let mut state = self.inner.state.write();
+        state.reset_if_scheduled();
+        let native = state
             .native
-            .as_ref()
+            .as_deref()
             .map(NativeHistogramState::snapshot)
             .transpose()?;
-
+        for ((_, count), bucket) in buckets.iter_mut().zip(state.counts.iter_mut()) {
+            *count = *value_mut(bucket);
+        }
+        let sum = f64::from_bits(*value_mut(&mut state.sum));
+        let created = state.created;
+        let count = state.native_only_count;
+        drop(state);
+        let count = buckets
+            .iter()
+            .fold(count, |total, (_, n)| total.wrapping_add(*n));
         Ok(HistogramSnapshot {
-            sum: inner.sum,
-            count: inner.count,
-            buckets: inner.buckets.clone(),
+            sum,
+            count,
+            buckets,
             native,
-            created: inner.created,
+            created,
         })
     }
 
@@ -586,58 +591,51 @@ impl EncodeMetric for Histogram {
     }
 }
 
-fn observe_classic(inner: &mut Inner, v: f64) -> Option<usize> {
-    inner.sum += v;
-    inner.count += 1;
-
-    if inner.buckets.is_empty() {
-        return None;
-    }
-
-    let first_bucket = if v.is_nan() {
-        inner.buckets.iter_mut().enumerate().next_back()
-    } else {
-        inner
-            .buckets
-            .iter_mut()
-            .enumerate()
-            .find(|(_i, (upper_bound, _value))| upper_bound >= &v)
-    };
-
-    match first_bucket {
-        Some((i, (_upper_bound, value))) => {
-            *value += 1;
-            Some(i)
+impl State {
+    #[inline]
+    fn observe(&mut self, index: Option<usize>, v: f64) {
+        self.reset_if_scheduled();
+        if let Some(native) = &mut self.native {
+            if !v.is_nan() && native.observe(v) {
+                // Replay the triggering observation after a native bucket limit
+                // reset. The sum and classic bucket are updated only once below.
+                let now = SystemTime::now();
+                native.reset(now);
+                native.observe(v);
+                self.reset_counts(now);
+            }
         }
-        None => None,
-    }
-}
-
-fn reset_observations(inner: &mut Inner, created: SystemTime) {
-    inner.sum = 0.0;
-    inner.count = 0;
-    for (_, count) in &mut inner.buckets {
-        *count = 0;
-    }
-    if let Some(native) = &mut inner.native {
-        native.reset(created);
-    }
-    if inner.created.is_some() {
-        inner.created = Some(created);
-    }
-}
-
-fn reset_if_scheduled(inner: &mut Inner) {
-    let Some(native) = inner.native.as_ref() else {
-        return;
-    };
-    if native.scheduled_reset.is_none() {
-        return;
+        let sum = value_mut(&mut self.sum);
+        *sum = (f64::from_bits(*sum) + v).to_bits();
+        let count = match index {
+            Some(i) => value_mut(&mut self.counts[i]),
+            None => &mut self.native_only_count,
+        };
+        *count = count.wrapping_add(1);
     }
 
-    let now = SystemTime::now();
-    if native.reset_is_due(now) {
-        reset_observations(inner, now);
+    fn reset_if_scheduled(&mut self) {
+        let Some(native) = &mut self.native else {
+            return;
+        };
+        if native.scheduled_reset.is_some() {
+            let now = SystemTime::now();
+            if native.reset_is_due(now) {
+                native.reset(now);
+                self.reset_counts(now);
+            }
+        }
+    }
+
+    fn reset_counts(&mut self, created: SystemTime) {
+        *value_mut(&mut self.sum) = 0;
+        self.native_only_count = 0;
+        for count in &mut self.counts {
+            *value_mut(count) = 0;
+        }
+        if self.created.is_some() {
+            self.created = Some(created);
+        }
     }
 }
 
@@ -1506,6 +1504,55 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_include_whole_observations() {
+        check_concurrent_observations(&Histogram::new([1.]));
+    }
+
+    #[test]
+    fn concurrent_observations_update_both_representations() {
+        let h = Histogram::new_classic_and_native([1.], NativeHistogramConfig::with_schema(0));
+        check_concurrent_observations(&h);
+        assert_eq!(
+            h.native_inner().native.as_ref().unwrap().positive,
+            [(0, 20000), (1, 20000)]
+        );
+    }
+
+    fn check_concurrent_observations(h: &Histogram) {
+        std::thread::scope(|scope| {
+            for value in [1., 2., 1., 2.] {
+                scope.spawn(move || {
+                    for _ in 0..10000 {
+                        h.observe(value);
+                    }
+                });
+            }
+            for _ in 0..1000 {
+                let s = h.snapshot().unwrap();
+                let a = s.buckets[0].1;
+                let b = s.buckets[1].1;
+                assert_eq!(s.count, a + b);
+                assert_eq!(s.sum, (a + b * 2) as f64);
+            }
+        });
+        assert_eq!(h.count(), 40000);
+        assert_eq!(h.sum(), 60000.);
+    }
+
+    #[test]
+    fn scheduled_reset_clears_both_representations() {
+        let h = Histogram::new_classic_and_native([1.], NativeHistogramConfig::with_schema(0));
+        h.observe(1.);
+        h.native_inner().native.as_mut().unwrap().scheduled_reset = Some(SystemTime::UNIX_EPOCH);
+        h.observe(2.);
+        let snapshot = h.snapshot().unwrap();
+        assert_eq!(snapshot.buckets, [(1., 0), (f64::INFINITY, 1)]);
+        assert_eq!(snapshot.count, 1);
+        assert_eq!(snapshot.sum, 2.);
+        assert_eq!(h.native_inner().native.as_ref().unwrap().positive, [(1, 1)]);
+    }
+
+    #[test]
     fn native_histogram_stores_sparse_buckets() {
         let h = Histogram::new_native(NativeHistogramConfig::with_schema(0));
         h.observe(1.0);
@@ -1513,9 +1560,9 @@ mod tests {
         h.observe(-2.0);
         h.observe(0.0);
 
+        assert_eq!(4, h.count());
         let inner = h.native_inner();
         let native = inner.native.as_ref().unwrap();
-        assert_eq!(4, inner.count);
         assert_eq!(1, native.zero_count);
         assert_eq!(2, native.positive.len());
         assert_eq!(1, native.negative.len());
@@ -1667,10 +1714,10 @@ mod tests {
 
         h.observe(2.0);
 
+        assert_eq!(1, h.count());
+        assert_eq!(2.0, h.sum());
         let inner = h.native_inner();
         let native = inner.native.as_ref().unwrap();
-        assert_eq!(1, inner.count);
-        assert_eq!(2.0, inner.sum);
         assert_eq!(8, native.schema);
         assert_eq!(0, native.zero_count);
         assert_eq!(1, native.positive.len());
@@ -1692,10 +1739,10 @@ mod tests {
         }
         h.observe(2.0);
 
+        assert_eq!(1, h.count());
+        assert_eq!(2.0, h.sum());
         let inner = h.native_inner();
         let native = inner.native.as_ref().unwrap();
-        assert_eq!(1, inner.count);
-        assert_eq!(2.0, inner.sum);
         assert_eq!(8, native.schema);
         assert_eq!(
             1,
@@ -1714,7 +1761,7 @@ mod tests {
         h.observe(1.0);
         h.observe(2.0);
 
-        assert_eq!(2, h.native_inner().count);
+        assert_eq!(2, h.count());
     }
 
     #[test]
@@ -1770,9 +1817,9 @@ mod tests {
         h.observe(1.0);
         h.observe(1.1);
 
+        assert_eq!(2, h.count());
         let inner = h.native_inner();
         let native = inner.native.as_ref().unwrap();
-        assert_eq!(2, inner.count);
         assert!(native.schema < 8);
         assert!(native.scheduled_reset.is_none());
     }
@@ -2348,12 +2395,13 @@ mod tests {
         h.observe(1.0);
         h.observe(4.0);
 
-        let inner = h.native_inner();
-        let native = inner.native.as_ref().unwrap();
-        assert_eq!(2, inner.count);
-        assert_eq!(5.0, inner.sum);
+        let inner = h.snapshot().unwrap();
         assert_eq!(1, inner.buckets[0].1);
         assert_eq!(1, inner.buckets[2].1);
+        assert_eq!(2, inner.count);
+        assert_eq!(5.0, inner.sum);
+        let state = h.native_inner();
+        let native = state.native.as_ref().unwrap();
         assert_eq!(
             2,
             native.positive.iter().map(|(_, count)| *count).sum::<u64>()
