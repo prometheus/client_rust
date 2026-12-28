@@ -7,9 +7,9 @@
 //! Derive crate for `prometheus_client`.
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
-use syn::DeriveInput;
+use proc_macro2::{Span, TokenStream as TokenStream2};
+use quote::{quote, quote_spanned};
+use syn::{spanned::Spanned, DeriveInput};
 
 fn error_spanned<T: quote::ToTokens>(tokens: &T, msg: &str) -> TokenStream {
     syn::Error::new_spanned(tokens, msg)
@@ -21,7 +21,7 @@ fn error_spanned<T: quote::ToTokens>(tokens: &T, msg: &str) -> TokenStream {
 enum FieldAttr {
     None,
     Flatten,
-    EncodeWith(syn::Path),
+    EncodeWith(syn::ExprPath),
 }
 
 impl FieldAttr {
@@ -32,7 +32,13 @@ impl FieldAttr {
                 let parsed = if meta.path.is_ident("flatten") {
                     FieldAttr::Flatten
                 } else if meta.path.is_ident("encode_with") {
-                    FieldAttr::EncodeWith(meta.value()?.parse()?)
+                    let value = meta.value()?;
+                    if value.peek(syn::LitStr) {
+                        return Err(value.error(
+                            "expected a function path without quotes, e.g. 'encode_with = Type::function'",
+                        ));
+                    }
+                    FieldAttr::EncodeWith(value.parse()?)
                 } else {
                     return Err(meta
                         .error("unknown attribute, expected 'flatten' or 'encode_with = <path>'"));
@@ -70,6 +76,15 @@ impl FieldAttr {
 ///   `EncodeLabelValue`, which allows labelling with types the crate can not
 ///   implement the trait for, e.g. `encode_with = reqwest::Method::as_str`.
 ///   It can not be combined with `flatten`.
+///
+///   The function has to return a different label value for each field value
+///   that compares unequal. Otherwise label sets that differ only in this field
+///   end up as duplicate series.
+///
+///   The returned type has to implement `EncodeLabelValue` itself. That is the
+///   case for `&str` and `&String`, but not for other references such as `&u64`
+///   or a reference to an enum that derives `EncodeLabelValue`, so return those
+///   by value.
 #[proc_macro_derive(EncodeLabelSet, attributes(prometheus))]
 pub fn derive_encode_label_set(input: TokenStream) -> TokenStream {
     let ast: DeriveInput = syn::parse(input).unwrap();
@@ -93,8 +108,12 @@ pub fn derive_encode_label_set(input: TokenStream) -> TokenStream {
                             })
                         } else {
                             let value = match &attr {
-                                FieldAttr::EncodeWith(path) => quote! { #path(&self.#ident) },
-                                _ => quote! { self.#ident },
+                                FieldAttr::EncodeWith(path) => {
+                                    // Report type errors at the attribute instead of the derive.
+                                    let span = Span::call_site().located_at(path.span());
+                                    quote_spanned! {span=> &#path(&self.#ident) }
+                                }
+                                _ => quote! { &self.#ident },
                             };
 
                             let ident_string = KEYWORD_IDENTIFIERS
@@ -109,7 +128,7 @@ pub fn derive_encode_label_set(input: TokenStream) -> TokenStream {
                                 EncodeLabelKey::encode(&#ident_string, &mut label_key_encoder)?;
 
                                 let mut label_value_encoder = label_key_encoder.encode_label_value()?;
-                                EncodeLabelValue::encode(&#value, &mut label_value_encoder)?;
+                                EncodeLabelValue::encode(#value, &mut label_value_encoder)?;
 
                                 label_value_encoder.finish()?;
                             })

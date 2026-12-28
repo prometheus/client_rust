@@ -224,6 +224,30 @@ mod encode_with {
         code.0 >= 500
     }
 
+    trait Display {
+        fn display(&self) -> &str;
+    }
+
+    impl Display for Verb {
+        fn display(&self) -> &str {
+            &self.0
+        }
+    }
+
+    fn encode_labels<S>(labels: &S) -> String
+    where
+        S: EncodeLabelSet + std::hash::Hash + Clone + Eq + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let mut registry = Registry::default();
+        let family = Family::<S, Counter>::default();
+        registry.register("c", "help", family.clone());
+        family.get_or_create(labels).inc();
+        let mut buffer = String::new();
+        encode(&mut buffer, &registry).unwrap();
+        let start = buffer.find('{').unwrap() + 1;
+        buffer[start..buffer.find('}').unwrap()].to_string()
+    }
+
     #[derive(EncodeLabelSet, Hash, Clone, Eq, PartialEq, Debug)]
     struct CommonLabels {
         a: u64,
@@ -270,6 +294,39 @@ mod encode_with {
     }
 
     #[test]
+    fn qualified_path() {
+        #[derive(EncodeLabelSet, Hash, Clone, Eq, PartialEq, Debug)]
+        struct Labels {
+            #[prometheus(encode_with = <Verb as Display>::display)]
+            method: Verb,
+        }
+
+        let labels = Labels {
+            method: Verb("GET".to_string()),
+        };
+        assert_eq!("method=\"GET\"", encode_labels(&labels));
+    }
+
+    #[test]
+    fn path_from_macro() {
+        macro_rules! labels {
+            ($name:ident, $path:path) => {
+                #[derive(EncodeLabelSet, Hash, Clone, Eq, PartialEq, Debug)]
+                struct $name {
+                    #[prometheus(encode_with = $path)]
+                    status: Code,
+                }
+            };
+        }
+        labels!(Labels, code_as_u16);
+
+        assert_eq!(
+            "status=\"503\"",
+            encode_labels(&Labels { status: Code(503) })
+        );
+    }
+
+    #[test]
     fn protobuf() {
         use prometheus_client::encoding::prometheus_protobuf::encode;
 
@@ -304,4 +361,5 @@ fn build() {
     let t = trybuild::TestCases::new();
     t.pass("tests/build/redefine-prelude-symbols.rs");
     t.compile_fail("tests/build/friendly-compilation-error-msg.rs");
+    t.compile_fail("tests/build/encode-with-type-error.rs");
 }

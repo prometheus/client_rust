@@ -44,6 +44,13 @@ struct MissingPath {
     a: u64,
 }
 
+// The path is not a string.
+#[derive(EncodeLabelSet)]
+struct QuotedPath {
+    #[prometheus(encode_with = "u64::to_string")]
+    a: u64,
+}
+
 // Struct: not supported by `EncodeLabelValue` (only enums are).
 #[derive(EncodeLabelValue)]
 struct StructForValue;
