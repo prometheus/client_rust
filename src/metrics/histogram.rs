@@ -456,6 +456,11 @@ impl Histogram {
                 state.observe(index, v);
                 return index;
             }
+            if self.inner.state.is_locked_exclusive() {
+                for _ in 0..24 {
+                    std::hint::spin_loop();
+                }
+            }
             // Native resets must update both representations together.
             let state = self.inner.state.read();
             if state.native.is_none() {
