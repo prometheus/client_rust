@@ -65,6 +65,9 @@ struct Inner {
     // off the cache lines modified by concurrent observations.
     state: CachePadded<RwLock<State>>,
     bounds: Box<[f64]>,
+    // Native support is fixed at construction, even across resets.
+    #[cfg(target_has_atomic = "64")]
+    has_native: bool,
 }
 
 impl Inner {
@@ -354,6 +357,8 @@ impl Histogram {
         };
         Self {
             inner: Arc::new(Inner {
+                #[cfg(target_has_atomic = "64")]
+                has_native: state.native.is_some(),
                 state: CachePadded::new(RwLock::new(state)),
                 bounds,
             }),
@@ -461,9 +466,9 @@ impl Histogram {
                     std::hint::spin_loop();
                 }
             }
-            // Native resets must update both representations together.
-            let state = self.inner.state.read();
-            if state.native.is_none() {
+            // Native resets must update both representations under the write lock.
+            if !self.inner.has_native {
+                let state = self.inner.state.read();
                 state.counts[i].fetch_add(1, Relaxed);
                 state.sum.inc_by(v);
                 return index;
