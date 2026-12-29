@@ -194,6 +194,11 @@ impl MetricEncoder<'_> {
         exemplar: Option<&Exemplar<S, ExemplarValue>>,
         created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
+        match self.metric_type {
+            MetricType::Counter | MetricType::Unknown => {}
+            _ => return Err(std::fmt::Error),
+        }
+
         let mut value = openmetrics_data_model::counter_value::Total::IntValue(0);
         let mut e = CounterValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
@@ -204,13 +209,14 @@ impl MetricEncoder<'_> {
                     value: Some(value.try_into()?),
                 },
             ),
-            _ => openmetrics_data_model::metric_point::Value::CounterValue(
+            MetricType::Counter => openmetrics_data_model::metric_point::Value::CounterValue(
                 openmetrics_data_model::CounterValue {
                     total: Some(value),
                     exemplar: exemplar.map(|e| e.try_into()).transpose()?,
                     created: created.map(Into::into),
                 },
             ),
+            _ => unreachable!("checked metric type above"),
         };
 
         self.family.push(openmetrics_data_model::Metric {
@@ -228,6 +234,11 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &GaugeValue,
     ) -> Result<(), std::fmt::Error> {
+        match self.metric_type {
+            MetricType::Gauge | MetricType::Unknown => {}
+            _ => return Err(std::fmt::Error),
+        }
+
         let mut value = openmetrics_data_model::gauge_value::Value::IntValue(0);
         let mut e = GaugeValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
@@ -238,9 +249,10 @@ impl MetricEncoder<'_> {
                     value: Some(value.into()),
                 },
             ),
-            _ => openmetrics_data_model::metric_point::Value::GaugeValue(
+            MetricType::Gauge => openmetrics_data_model::metric_point::Value::GaugeValue(
                 openmetrics_data_model::GaugeValue { value: Some(value) },
             ),
+            _ => unreachable!("checked metric type above"),
         };
 
         self.family.push(openmetrics_data_model::Metric {
@@ -1177,6 +1189,44 @@ mod tests {
         );
         assert!(encode_counter(max + 1).is_err());
         assert!(encode_counter(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn reject_mismatched_counter_and_gauge_types() {
+        use crate::collector::Collector;
+        use crate::encoding::{DescriptorEncoder as GenericDescriptorEncoder, EncodeMetric};
+        use crate::metrics::counter::ConstCounter;
+        use crate::metrics::gauge::ConstGauge;
+
+        #[derive(Debug)]
+        struct CounterInGauge;
+
+        impl Collector for CounterInGauge {
+            fn encode(&self, mut encoder: GenericDescriptorEncoder) -> Result<(), std::fmt::Error> {
+                let metric =
+                    encoder.encode_descriptor("sample", "Example", None, MetricType::Gauge)?;
+                ConstCounter::new(3u64).encode(metric)
+            }
+        }
+
+        #[derive(Debug)]
+        struct GaugeInCounter;
+
+        impl Collector for GaugeInCounter {
+            fn encode(&self, mut encoder: GenericDescriptorEncoder) -> Result<(), std::fmt::Error> {
+                let metric =
+                    encoder.encode_descriptor("sample", "Example", None, MetricType::Counter)?;
+                ConstGauge::new(-5i64).encode(metric)
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(CounterInGauge));
+        assert!(encode(&registry).is_err());
+
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(GaugeInCounter));
+        assert!(encode(&registry).is_err());
     }
 
     fn extract_metric_type(metric_set: &openmetrics_data_model::MetricSet) -> i32 {
