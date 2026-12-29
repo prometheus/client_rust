@@ -602,18 +602,8 @@ impl EncodeMetric for Histogram {
 impl State {
     #[inline]
     fn observe(&mut self, index: Option<usize>, v: f64) {
-        reset_if_scheduled(self);
-        if self
-            .native
-            .as_mut()
-            .is_some_and(|native| !v.is_nan() && native.observe(v))
-        {
-            // Replay the triggering observation after a native bucket limit
-            // reset. The sum and classic bucket are updated only once below.
-            reset_observations(self, SystemTime::now());
-            if let Some(native) = &mut self.native {
-                native.observe(v);
-            }
+        if self.native.is_some() {
+            self.observe_native(v);
         }
         let sum = value_mut(&mut self.sum);
         *sum = (f64::from_bits(*sum) + v).to_bits();
@@ -622,6 +612,23 @@ impl State {
             None => &mut self.native_only_count,
         };
         *count = count.wrapping_add(1);
+    }
+
+    #[inline(never)]
+    fn observe_native(&mut self, v: f64) {
+        reset_if_scheduled(self);
+        if self
+            .native
+            .as_mut()
+            .is_some_and(|native| !v.is_nan() && native.observe(v))
+        {
+            // Replay the triggering observation after a native bucket limit
+            // reset. The caller updates the sum and classic bucket only once.
+            reset_observations(self, SystemTime::now());
+            if let Some(native) = &mut self.native {
+                native.observe(v);
+            }
+        }
     }
 }
 
