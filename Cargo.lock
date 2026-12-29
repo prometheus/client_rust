@@ -2466,7 +2466,6 @@ dependencies = [
  "async-std",
  "axum",
  "criterion",
- "crossbeam-utils",
  "futures",
  "http-body-util",
  "http-types",

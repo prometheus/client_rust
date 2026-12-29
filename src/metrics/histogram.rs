@@ -11,7 +11,6 @@ use crate::metrics::exemplar::Exemplar;
 use super::{MetricType, TypedMetric};
 #[cfg(target_has_atomic = "64")]
 use crate::metrics::counter::Atomic;
-use crossbeam_utils::CachePadded;
 use parking_lot::{RwLock, RwLockWriteGuard};
 use std::collections::HashMap;
 use std::iter::{self, once};
@@ -57,6 +56,19 @@ const SCHEMA_MAX: i8 = 8;
 #[derive(Clone, Debug)]
 pub struct Histogram {
     inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+#[cfg_attr(target_arch = "x86_64", repr(align(64)))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(align(128)))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
 #[derive(Debug)]
@@ -359,7 +371,7 @@ impl Histogram {
             inner: Arc::new(Inner {
                 #[cfg(target_has_atomic = "64")]
                 has_native: state.native.is_some(),
-                state: CachePadded::new(RwLock::new(state)),
+                state: CachePadded(RwLock::new(state)),
                 bounds,
             }),
         }

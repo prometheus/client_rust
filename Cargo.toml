@@ -28,7 +28,6 @@ test-util = []
 members = ["derive-encode"]
 
 [dependencies]
-crossbeam-utils = "0.8"
 itoa = "1.0"
 parking_lot = "0.12"
 prometheus-client-derive-encode = { version = "0.5.1", path = "derive-encode" }
