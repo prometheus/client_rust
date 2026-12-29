@@ -254,6 +254,11 @@ impl MetricEncoder<'_> {
         exemplar: Option<&Exemplar<S, ExemplarValue>>,
         created: Option<SystemTime>,
     ) -> Result<(), std::fmt::Error> {
+        match self.metric_type {
+            MetricType::Counter | MetricType::Unknown => {}
+            _ => return Err(std::fmt::Error),
+        }
+
         let mut value = 0.0;
         let mut e = CounterValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
@@ -264,13 +269,14 @@ impl MetricEncoder<'_> {
         };
         match self.metric_type {
             MetricType::Unknown => metric.untyped = Some(prometheus_data_model::Untyped { value }),
-            _ => {
+            MetricType::Counter => {
                 metric.counter = Some(prometheus_data_model::Counter {
                     value,
                     exemplar: exemplar.map(TryInto::try_into).transpose()?,
                     start_timestamp: created.map(system_time_to_timestamp).transpose()?,
                 })
             }
+            _ => unreachable!("checked metric type above"),
         }
         self.family.push(metric);
 
@@ -281,6 +287,11 @@ impl MetricEncoder<'_> {
         &mut self,
         v: &GaugeValue,
     ) -> Result<(), std::fmt::Error> {
+        match self.metric_type {
+            MetricType::Gauge | MetricType::Unknown => {}
+            _ => return Err(std::fmt::Error),
+        }
+
         let mut value = 0.0;
         let mut e = GaugeValueEncoder { value: &mut value }.into();
         v.encode(&mut e)?;
@@ -291,7 +302,8 @@ impl MetricEncoder<'_> {
         };
         match self.metric_type {
             MetricType::Unknown => metric.untyped = Some(prometheus_data_model::Untyped { value }),
-            _ => metric.gauge = Some(prometheus_data_model::Gauge { value }),
+            MetricType::Gauge => metric.gauge = Some(prometheus_data_model::Gauge { value }),
+            _ => unreachable!("checked metric type above"),
         }
         self.family.push(metric);
 
@@ -1132,5 +1144,43 @@ mod tests {
             1.5,
             metric_families[4].metric[0].untyped.as_ref().unwrap().value
         );
+    }
+
+    #[test]
+    fn reject_mismatched_counter_and_gauge_types() {
+        use crate::collector::Collector;
+        use crate::encoding::{DescriptorEncoder as GenericDescriptorEncoder, EncodeMetric};
+        use crate::metrics::counter::ConstCounter;
+        use crate::metrics::gauge::ConstGauge;
+
+        #[derive(Debug)]
+        struct CounterInGauge;
+
+        impl Collector for CounterInGauge {
+            fn encode(&self, mut encoder: GenericDescriptorEncoder) -> Result<(), std::fmt::Error> {
+                let metric =
+                    encoder.encode_descriptor("sample", "Example", None, MetricType::Gauge)?;
+                ConstCounter::new(3u64).encode(metric)
+            }
+        }
+
+        #[derive(Debug)]
+        struct GaugeInCounter;
+
+        impl Collector for GaugeInCounter {
+            fn encode(&self, mut encoder: GenericDescriptorEncoder) -> Result<(), std::fmt::Error> {
+                let metric =
+                    encoder.encode_descriptor("sample", "Example", None, MetricType::Counter)?;
+                ConstGauge::new(-5i64).encode(metric)
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(CounterInGauge));
+        assert!(encode(&registry).is_err());
+
+        let mut registry = Registry::default();
+        registry.register_collector(Box::new(GaugeInCounter));
+        assert!(encode(&registry).is_err());
     }
 }
