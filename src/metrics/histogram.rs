@@ -467,24 +467,22 @@ impl Histogram {
             .iter()
             .position(|bound| v <= *bound)
             .or_else(|| bounds.len().checked_sub(1));
+        // Native resets must update both representations under the write lock.
         #[cfg(target_has_atomic = "64")]
-        if let Some(i) = index {
+        if let (false, Some(i)) = (self.inner.has_native, index) {
             if let Some(mut state) = self.inner.state.try_write() {
                 state.observe(index, v);
-                return index;
-            }
-            if self.inner.state.is_locked_exclusive() {
-                for _ in 0..24 {
-                    std::hint::spin_loop();
+            } else {
+                if self.inner.state.is_locked_exclusive() {
+                    for _ in 0..4 {
+                        std::hint::spin_loop();
+                    }
                 }
-            }
-            // Native resets must update both representations under the write lock.
-            if !self.inner.has_native {
                 let state = self.inner.state.read();
                 state.counts[i].fetch_add(1, Relaxed);
                 state.sum.inc_by(v);
-                return index;
             }
+            return index;
         }
         self.inner.lock().observe(index, v);
         index
