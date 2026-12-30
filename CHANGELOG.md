@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `http::ScrapeHandler` to answer scrapes over HTTP: it negotiates the format from the `Accept` header, encodes a `Registry` and returns the status, headers and body to copy into the response of any HTTP framework. See [PR 387].
 - Added `Counter::with_created`, `ConstCounter::with_created` and `Histogram::with_created` to expose the OpenMetrics Created timestamp in the protobuf formats, so ingestors can count the first increments of a new series. Native histograms now also send `created` (their last reset) in OpenMetrics protobuf; other metrics without it encode as before. See [PR 395].
 - Added the `#[prometheus(encode_with = path)]` field attribute to `#[derive(EncodeLabelSet)]`. The function at `path` takes a reference to the field and returns any `EncodeLabelValue`, so types from other crates can be used as labels without a wrapper, e.g. `encode_with = reqwest::Method::as_str`. See [PR 410].
+- Added `Histogram::observe_many` to observe multiple values with a single lock acquisition.
 
 ### Changed
 
