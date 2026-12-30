@@ -395,6 +395,24 @@ impl Histogram {
         self.observe_and_bucket(v);
     }
 
+    /// Observe many values, acquiring the histogram lock once.
+    ///
+    /// Values are observed in order with the same reset and bucket-limit semantics as calling
+    /// [`Self::observe`] for each value. The lock is held for the whole batch, so very large
+    /// batches can delay concurrent observations and scrapes.
+    ///
+    /// ```
+    /// # use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+    /// let histogram = Histogram::new(exponential_buckets(1.0, 2.0, 10));
+    /// histogram.observe_many([4.2, 1.5]);
+    /// ```
+    pub fn observe_many(&self, values: impl IntoIterator<Item = f64>) {
+        let mut inner = self.inner.lock();
+        for v in values {
+            observe_locked(&mut inner, v);
+        }
+    }
+
     /// Returns the current sum of all observations.
     #[cfg(any(test, feature = "test-util"))]
     pub fn sum(&self) -> f64 {
@@ -414,27 +432,7 @@ impl Histogram {
     /// [`HistogramWithExemplars`](crate::metrics::exemplar::HistogramWithExemplars).
     pub(crate) fn observe_and_bucket(&self, v: f64) -> Option<usize> {
         let mut inner = self.inner.lock();
-        reset_if_scheduled(&mut inner);
-        let mut bucket = observe_classic(&mut inner, v);
-
-        let reset = if let Some(native) = &mut inner.native {
-            !v.is_nan() && native.observe(v)
-        } else {
-            false
-        };
-
-        if reset {
-            let created = SystemTime::now();
-            reset_observations(&mut inner, created);
-            bucket = observe_classic(&mut inner, v);
-            if let Some(native) = &mut inner.native {
-                if !v.is_nan() {
-                    native.observe(v);
-                }
-            }
-        }
-
-        bucket
+        observe_locked(&mut inner, v)
     }
 
     fn snapshot(&self) -> Result<HistogramSnapshot, std::fmt::Error> {
@@ -573,6 +571,30 @@ fn observe_classic(inner: &mut Inner, v: f64) -> Option<usize> {
         }
         None => None,
     }
+}
+
+fn observe_locked(inner: &mut Inner, v: f64) -> Option<usize> {
+    reset_if_scheduled(inner);
+    let mut bucket = observe_classic(inner, v);
+
+    let reset = if let Some(native) = &mut inner.native {
+        !v.is_nan() && native.observe(v)
+    } else {
+        false
+    };
+
+    if reset {
+        let created = SystemTime::now();
+        reset_observations(inner, created);
+        bucket = observe_classic(inner, v);
+        if let Some(native) = &mut inner.native {
+            if !v.is_nan() {
+                native.observe(v);
+            }
+        }
+    }
+
+    bucket
 }
 
 fn reset_observations(inner: &mut Inner, created: SystemTime) {
@@ -1383,6 +1405,101 @@ mod tests {
     fn histogram() {
         let histogram = Histogram::new(exponential_buckets(1.0, 2.0, 10));
         histogram.observe(1.0);
+    }
+
+    #[test]
+    fn observe_many_matches_observe() {
+        const BUCKETS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
+        const VALUES: [f64; 9] = [0.0, 0.25, 0.5, 1.0, 1.5, 2.0, -1.5, f64::INFINITY, f64::NAN];
+
+        let batched = Histogram::new_classic_and_native(
+            BUCKETS,
+            NativeHistogramConfig::with_schema(3).max_buckets(4),
+        );
+        let sequential = Histogram::new_classic_and_native(
+            BUCKETS,
+            NativeHistogramConfig::with_schema(3).max_buckets(4),
+        );
+
+        batched.observe_many(VALUES);
+        for value in VALUES {
+            sequential.observe(value);
+        }
+
+        let batched = batched.snapshot().unwrap();
+        let sequential = sequential.snapshot().unwrap();
+        assert_eq!(batched.sum.to_bits(), sequential.sum.to_bits());
+        assert_eq!(batched.count, sequential.count);
+        assert_eq!(batched.buckets, sequential.buckets);
+        assert_eq!(batched.created, sequential.created);
+        let batched_native = batched.native.unwrap();
+        let sequential_native = sequential.native.unwrap();
+        assert_eq!(batched_native.schema, sequential_native.schema);
+        assert_eq!(
+            batched_native.zero_threshold.to_bits(),
+            sequential_native.zero_threshold.to_bits()
+        );
+        assert_eq!(batched_native.zero_count, sequential_native.zero_count);
+        assert_eq!(
+            batched_native.negative.spans,
+            sequential_native.negative.spans
+        );
+        assert_eq!(
+            batched_native.negative.deltas,
+            sequential_native.negative.deltas
+        );
+        assert_eq!(
+            batched_native.positive.spans,
+            sequential_native.positive.spans
+        );
+        assert_eq!(
+            batched_native.positive.deltas,
+            sequential_native.positive.deltas
+        );
+    }
+
+    #[test]
+    fn observe_many_empty_is_noop() {
+        let histogram = Histogram::new([1.0]);
+        histogram.observe_many(std::iter::empty());
+
+        let snapshot = histogram.snapshot().unwrap();
+        assert_eq!(snapshot.count, 0);
+        assert_eq!(snapshot.sum, 0.0);
+        assert_eq!(snapshot.buckets, vec![(1.0, 0), (f64::INFINITY, 0)]);
+    }
+
+    #[test]
+    fn observe_many_triggers_scheduled_reset() {
+        let histogram = Histogram::new_native(
+            NativeHistogramConfig::with_schema(8)
+                .max_buckets(1)
+                .min_reset_duration(Duration::from_secs(60)),
+        );
+        histogram.observe(1.0);
+        histogram.observe(1.1);
+
+        {
+            let mut inner = histogram.inner.lock();
+            let native = inner.native.as_mut().unwrap();
+            assert!(native.schema < 8);
+            assert!(native.scheduled_reset.is_some());
+            native.scheduled_reset = Some(SystemTime::now() - Duration::from_secs(1));
+        }
+
+        histogram.observe_many([2.0, 3.0]);
+
+        let inner = histogram.inner.lock();
+        let native = inner.native.as_ref().unwrap();
+        assert_eq!(2, inner.count);
+        assert_eq!(5.0, inner.sum);
+        assert_eq!(7, native.schema);
+        assert_eq!(0, native.zero_count);
+        assert_eq!(
+            2,
+            native.positive.iter().map(|(_, count)| *count).sum::<u64>()
+        );
+        assert!(native.negative.is_empty());
     }
 
     #[test]
