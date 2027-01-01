@@ -69,9 +69,13 @@ pub struct Registry {
 
 impl Registry {
     /// Creates a new default [`Registry`] with the given prefix.
+    ///
+    /// Note: The prefix must match `[a-zA-Z_:][a-zA-Z0-9_:]*`. Invalid prefixes
+    /// panic when debug assertions are enabled.
+    #[track_caller]
     pub fn with_prefix(prefix: impl Into<String>) -> Self {
         Self {
-            prefix: Some(Prefix(prefix.into())),
+            prefix: Some(Prefix::new(prefix.into())),
             ..Default::default()
         }
     }
@@ -87,12 +91,16 @@ impl Registry {
     }
 
     /// Creates a new default [`Registry`] with the given prefix and labels.
+    ///
+    /// Note: The prefix must match `[a-zA-Z_:][a-zA-Z0-9_:]*`. Invalid prefixes
+    /// panic when debug assertions are enabled.
+    #[track_caller]
     pub fn with_prefix_and_labels(
         prefix: impl Into<String>,
         labels: impl Iterator<Item = (Cow<'static, str>, Cow<'static, str>)>,
     ) -> Self {
         Self {
-            prefix: Some(Prefix(prefix.into())),
+            prefix: Some(Prefix::new(prefix.into())),
             labels: labels.into_iter().collect(),
             ..Default::default()
         }
@@ -108,6 +116,11 @@ impl Registry {
     ///
     /// Note: A full stop punctuation mark (`.`) is automatically added to the
     /// passed help text unless it already ends with one.
+    ///
+    /// Note: Metric names (and units passed to [`Registry::register_with_unit`])
+    /// must produce a valid Prometheus/OpenMetrics metric name matching
+    /// `[a-zA-Z_:][a-zA-Z0-9_:]*`. Invalid names or units panic when debug
+    /// assertions are enabled.
     ///
     /// Note: Registering a name that is already registered in this
     /// [`Registry`] is an error and panics when debug assertions are enabled.
@@ -178,6 +191,29 @@ impl Registry {
         unit: Option<Unit>,
     ) {
         let descriptor = Descriptor::new(name, help, unit);
+        #[cfg(debug_assertions)]
+        {
+            if self.prefix.is_some() {
+                assert!(
+                    is_valid_metric_name_suffix(&descriptor.name),
+                    "metric name {:?} must match [a-zA-Z0-9_:]+",
+                    descriptor.name
+                );
+            } else {
+                assert!(
+                    is_valid_metric_name(&descriptor.name),
+                    "metric name {:?} must match [a-zA-Z_:][a-zA-Z0-9_:]*",
+                    descriptor.name
+                );
+            }
+            if let Some(unit) = &descriptor.unit {
+                assert!(
+                    is_valid_metric_name_suffix(unit.as_str()),
+                    "metric unit {:?} must match [a-zA-Z0-9_:]+",
+                    unit.as_str()
+                );
+            }
+        }
         debug_assert!(
             metric.metric_type() != MetricType::Counter || !descriptor.name.ends_with("_total"),
             "counter name {} must not end with _total, the suffix is added during encoding",
@@ -268,13 +304,29 @@ impl Registry {
     /// subsystem_b_registry.register("counter_2", "", subsystem_b_counter_2.clone());
     /// ```
     ///
+    /// Note: The prefix must produce a valid Prometheus/OpenMetrics metric name
+    /// prefix matching `[a-zA-Z_:][a-zA-Z0-9_:]*`. Invalid prefixes panic when
+    /// debug assertions are enabled.
+    ///
     /// See [`Registry::sub_registry_with_label`] for the same functionality,
     /// but namespacing with a label instead of a metric name prefix.
+    #[track_caller]
     pub fn sub_registry_with_prefix<P: AsRef<str>>(&mut self, prefix: P) -> &mut Self {
+        let prefix = prefix.as_ref();
+        let combined = match &self.prefix {
+            Some(existing) => {
+                #[cfg(debug_assertions)]
+                assert!(
+                    is_valid_metric_name_suffix(prefix),
+                    "metric prefix {:?} must match [a-zA-Z0-9_:]+",
+                    prefix
+                );
+                Prefix(format!("{}_{}", existing.0, prefix))
+            }
+            None => Prefix::new(prefix.to_owned()),
+        };
         let sub_registry = Registry {
-            prefix: Some(Prefix(
-                self.prefix.clone().map(|p| p.0 + "_").unwrap_or_default() + prefix.as_ref(),
-            )),
+            prefix: Some(combined),
             labels: self.labels.clone(),
             ..Default::default()
         };
@@ -347,15 +399,44 @@ impl Registry {
 pub(crate) struct Prefix(String);
 
 impl Prefix {
+    #[track_caller]
+    fn new(prefix: String) -> Self {
+        #[cfg(debug_assertions)]
+        assert!(
+            is_valid_metric_name(&prefix),
+            "metric prefix {:?} must match [a-zA-Z_:][a-zA-Z0-9_:]*",
+            prefix
+        );
+        Self(prefix)
+    }
+
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
 }
 
 impl From<String> for Prefix {
+    #[track_caller]
     fn from(s: String) -> Self {
-        Prefix(s)
+        Prefix::new(s)
     }
+}
+
+#[cfg(debug_assertions)]
+fn is_valid_metric_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b':'
+}
+
+#[cfg(debug_assertions)]
+fn is_valid_metric_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_' || b == b':')
+        && bytes.all(is_valid_metric_name_char)
+}
+
+#[cfg(debug_assertions)]
+fn is_valid_metric_name_suffix(suffix: &str) -> bool {
+    !suffix.is_empty() && suffix.bytes().all(is_valid_metric_name_char)
 }
 
 /// OpenMetrics metric descriptor.
@@ -531,5 +612,118 @@ mod tests {
         crate::encoding::text::encode(&mut encoded, &registry).unwrap();
         assert!(encoded.contains("# TYPE size counter\n"));
         assert!(encoded.contains("# TYPE sub_size counter\n"));
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric name \"my counter\" must match")
+    )]
+    fn register_metric_name_with_space() {
+        Registry::default().register("my counter", "help", Counter::<u64>::default());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric name \"my-counter\" must match")
+    )]
+    fn register_metric_name_with_invalid_char() {
+        Registry::default().register("my-counter", "help", Counter::<u64>::default());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric name \"1_counter\" must match")
+    )]
+    fn register_metric_name_starting_with_digit() {
+        Registry::default().register("1_counter", "help", Counter::<u64>::default());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric name \"\" must match")
+    )]
+    fn register_empty_metric_name() {
+        Registry::default().register("", "help", Counter::<u64>::default());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric name \"\" must match")
+    )]
+    fn register_empty_metric_name_in_prefixed_registry() {
+        Registry::with_prefix("http").register("", "help", Counter::<u64>::default());
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric unit \"per second\" must match")
+    )]
+    fn register_invalid_unit() {
+        Registry::default().register_with_unit(
+            "rate",
+            "help",
+            Unit::Other("per second".to_owned()),
+            Counter::<u64>::default(),
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric prefix \"my prefix\" must match")
+    )]
+    fn with_prefix_invalid() {
+        let _ = Registry::with_prefix("my prefix");
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric prefix \"1_sub\" must match")
+    )]
+    fn sub_registry_with_prefix_invalid() {
+        let mut registry = Registry::default();
+        let _ = registry.sub_registry_with_prefix("1_sub");
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "metric prefix \"my sub\" must match")
+    )]
+    fn sub_registry_nested_prefix_invalid() {
+        let mut registry = Registry::with_prefix("http");
+        let _ = registry.sub_registry_with_prefix("my sub");
+    }
+
+    #[test]
+    fn register_valid_metric_names() {
+        let mut registry = Registry::default();
+        registry.register("_internal", "help", Counter::<u64>::default());
+        registry.register(":recording:rule_1", "help", Counter::<u64>::default());
+        registry.register_with_unit(
+            "latency",
+            "help",
+            Unit::Other("100ms".to_owned()),
+            Counter::<u64>::default(),
+        );
+        let http = registry.sub_registry_with_prefix("http");
+        http.register("2xx_requests", "help", Counter::<u64>::default());
+        http.sub_registry_with_prefix("2xx")
+            .register("count", "help", Counter::<u64>::default());
+
+        let mut encoded = String::new();
+        crate::encoding::text::encode(&mut encoded, &registry).unwrap();
+        assert!(encoded.contains("# TYPE _internal counter\n"));
+        assert!(encoded.contains("# TYPE :recording:rule_1 counter\n"));
+        assert!(encoded.contains("# TYPE latency_100ms counter\n"));
+        assert!(encoded.contains("# TYPE http_2xx_requests counter\n"));
+        assert!(encoded.contains("# TYPE http_2xx_count counter\n"));
     }
 }

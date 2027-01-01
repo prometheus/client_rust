@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Encoding a metric family now panics when two entries encode to the same labels
   and debug assertions are enabled. The panic message includes the duplicate labels.
   The check is disabled in release builds without debug assertions. See [Issue 382].
+- Registering a metric with an invalid name, unit, or registry prefix (not
+  matching Prometheus/OpenMetrics `[a-zA-Z_:][a-zA-Z0-9_:]*`) now panics when
+  debug assertions are enabled, including default development and test builds.
+  The check is disabled in builds without debug assertions. See [Issue 112].
 - The OpenMetrics text encoder now writes family labels before a histogram's
   `le` label and before an `Info` metric's labels, e.g.
   `{region="eu",method="GET",le="1.0"}` instead of
@@ -59,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [PR 410]: https://github.com/prometheus/client_rust/pull/410
 [Issue 382]: https://github.com/prometheus/client_rust/issues/382
 [Issue 292]: https://github.com/prometheus/client_rust/issues/292
+[Issue 112]: https://github.com/prometheus/client_rust/issues/112
 [Issue 52]: https://github.com/prometheus/client_rust/issues/52
 [zmij]: https://github.com/vitaut/zmij
 [dtoa]: https://github.com/dtolnay/dtoa
