@@ -459,18 +459,17 @@ mod tests {
     use crate::metrics::histogram::{exponential_buckets, Histogram};
 
     #[test]
-    #[cfg_attr(
-        debug_assertions,
-        should_panic(expected = "duplicate labels in metric family: foo=\"\"")
-    )]
-    fn encode_family_duplicate_labels() {
+    fn encode_family_none_and_empty_labels_are_distinct() {
         let family = Family::<[(&str, Option<&str>); 1], Counter>::default();
         family.get_or_create(&[("foo", None)]).inc();
         family.get_or_create(&[("foo", Some(""))]).inc();
 
         let mut registry = crate::registry::Registry::default();
         registry.register("requests", "Number of requests", family);
-        crate::encoding::text::encode(&mut String::new(), &registry).unwrap();
+        let mut encoded = String::new();
+        crate::encoding::text::encode(&mut encoded, &registry).unwrap();
+        assert!(encoded.contains("requests_total 1"));
+        assert!(encoded.contains("requests_total{foo=\"\"} 1"));
     }
 
     #[test]

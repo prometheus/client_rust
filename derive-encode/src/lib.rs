@@ -123,14 +123,16 @@ pub fn derive_encode_label_set(input: TokenStream) -> TokenStream {
                                 .unwrap_or_else(|| ident.to_string());
 
                             Ok(quote! {
-                                let mut label_encoder = encoder.encode_label();
-                                let mut label_key_encoder = label_encoder.encode_label_key()?;
-                                EncodeLabelKey::encode(&#ident_string, &mut label_key_encoder)?;
+                                if !EncodeLabelValue::omit_label(#value) {
+                                    let mut label_encoder = encoder.encode_label();
+                                    let mut label_key_encoder = label_encoder.encode_label_key()?;
+                                    EncodeLabelKey::encode(&#ident_string, &mut label_key_encoder)?;
 
-                                let mut label_value_encoder = label_key_encoder.encode_label_value()?;
-                                EncodeLabelValue::encode(#value, &mut label_value_encoder)?;
+                                    let mut label_value_encoder = label_key_encoder.encode_label_value()?;
+                                    EncodeLabelValue::encode(#value, &mut label_value_encoder)?;
 
-                                label_value_encoder.finish()?;
+                                    label_value_encoder.finish()?;
+                                }
                             })
                         }
                     })
