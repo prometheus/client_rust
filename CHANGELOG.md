@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Option` label values now omit the label when `None`, so `None` and `Some("")` no longer encode as the same series.
 - The floating point to string library changed from [dtoa] to [zmij].
   zmij uses a shorter notation
   (`0.000001` becomes `1e-6` and `10000000000000000.0` becomes `1e+16`)

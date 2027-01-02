@@ -638,6 +638,9 @@ impl LabelEncoder<'_> {
 impl<K: EncodeLabelKey, V: EncodeLabelValue> EncodeLabel for (K, V) {
     fn encode(&self, mut encoder: LabelEncoder) -> Result<(), std::fmt::Error> {
         let (key, value) = self;
+        if value.omit_label() {
+            return Ok(());
+        }
 
         let mut label_key_encoder = encoder.encode_label_key()?;
         key.encode(&mut label_key_encoder)?;
@@ -761,6 +764,13 @@ where
 pub trait EncodeLabelValue {
     /// Encode oneself into the given encoder.
     fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error>;
+
+    /// Return true when this value should omit its label entirely.
+    ///
+    /// `None` omits the label so it does not collide with `Some("")`.
+    fn omit_label(&self) -> bool {
+        false
+    }
 }
 
 /// Encoder for a label value.
@@ -852,6 +862,10 @@ where
     fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
         EncodeLabelValue::encode(&self.as_ref(), encoder)
     }
+
+    fn omit_label(&self) -> bool {
+        EncodeLabelValue::omit_label(&self.as_ref())
+    }
 }
 
 impl<T> EncodeLabelValue for Arc<T>
@@ -862,6 +876,10 @@ where
     fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
         EncodeLabelValue::encode(&self.as_ref(), encoder)
     }
+
+    fn omit_label(&self) -> bool {
+        EncodeLabelValue::omit_label(&self.as_ref())
+    }
 }
 
 impl<T> EncodeLabelValue for Rc<T>
@@ -871,6 +889,10 @@ where
 {
     fn encode(&self, encoder: &mut LabelValueEncoder) -> Result<(), std::fmt::Error> {
         EncodeLabelValue::encode(&self.as_ref(), encoder)
+    }
+
+    fn omit_label(&self) -> bool {
+        EncodeLabelValue::omit_label(&self.as_ref())
     }
 }
 
@@ -889,6 +911,10 @@ where
             Some(v) => EncodeLabelValue::encode(v, encoder),
             None => EncodeLabelValue::encode(&"", encoder),
         }
+    }
+
+    fn omit_label(&self) -> bool {
+        self.is_none()
     }
 }
 
